@@ -10,6 +10,7 @@ interface PairingModalProps {
   players: ConnectedPlayer[];
   onClose: () => void;
   onRenewCode: () => void;
+  onEnsureSession: () => void;
   onKickPlayer: (playerId: string) => void;
   onOpenLocalController: () => void;
 }
@@ -21,38 +22,58 @@ export const PairingModal: React.FC<PairingModalProps> = ({
   players,
   onClose,
   onRenewCode,
+  onEnsureSession,
   onKickPlayer,
   onOpenLocalController,
 }) => {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
 
-  const controllerUrl =
-    typeof window !== 'undefined' && pairingCode
-      ? `${window.location.origin}/?mode=controller&session=${pairingCode}`
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const controllerUrl = pairingCode && origin ? `${origin}/?mode=controller&session=${pairingCode}` : '';
+  const serverQrUrl =
+    pairingCode.length === 6 && origin
+      ? `/api/qr?code=${encodeURIComponent(pairingCode)}&origin=${encodeURIComponent(origin)}`
       : '';
 
   useEffect(() => {
-    if (!open || !controllerUrl) return;
+    if (!open) return;
+    if (!pairingCode) {
+      onEnsureSession();
+      return;
+    }
+    if (!controllerUrl) return;
     let cancelled = false;
-    QRCode.toDataURL(controllerUrl, {
-      width: 240,
-      margin: 2,
-      color: { dark: '#070A10', light: '#F8FAFC' },
-    })
-      .then((url) => {
-        if (!cancelled) setQrDataUrl(url);
+
+    const qrLib = (QRCode as unknown as { toDataURL?: typeof QRCode.toDataURL; default?: { toDataURL?: typeof QRCode.toDataURL } });
+    const toDataURL = qrLib.toDataURL || qrLib.default?.toDataURL;
+
+    if (typeof toDataURL === 'function') {
+      toDataURL(controllerUrl, {
+        width: 240,
+        margin: 2,
+        color: { dark: '#070A10', light: '#FFFFFF' },
       })
-      .catch(() => {});
+        .then((url) => {
+          if (!cancelled) setQrDataUrl(url);
+        })
+        .catch(() => {
+          if (!cancelled) setQrDataUrl('');
+        });
+    } else {
+      setQrDataUrl('');
+    }
+
     return () => {
       cancelled = true;
     };
-  }, [open, controllerUrl]);
+  }, [open, pairingCode, controllerUrl, onEnsureSession]);
 
   if (!open) return null;
 
   const formattedCode = pairingCode ? `${pairingCode.slice(0, 3)} ${pairingCode.slice(3)}` : '--- ---';
   const remainingMins = Math.max(1, Math.round((expiresAt - Date.now()) / 60000));
+  const qrImageSrc = qrDataUrl || serverQrUrl;
 
   const handleCopy = () => {
     if (!controllerUrl) return;
@@ -84,10 +105,22 @@ export const PairingModal: React.FC<PairingModalProps> = ({
           {/* QR & Pairing Code */}
           <div className="md:col-span-5 flex flex-col items-center bg-[#070B14] border border-white/10 rounded-2xl p-6">
             <div className="w-52 h-52 rounded-xl bg-white p-2.5 flex items-center justify-center mb-4">
-              {qrDataUrl ? (
-                <img src={qrDataUrl} alt="QR Code PLAYLINK" className="w-full h-full object-contain" />
+              {qrImageSrc ? (
+                <img
+                  src={qrImageSrc}
+                  alt="QR Code PLAYLINK"
+                  onError={() => {
+                    if (qrDataUrl && serverQrUrl) setQrDataUrl('');
+                  }}
+                  className="w-full h-full object-contain"
+                />
               ) : (
-                <div className="text-xs text-slate-500">Gerando QR Code...</div>
+                <button
+                  onClick={onEnsureSession}
+                  className="text-xs text-slate-700 font-medium underline"
+                >
+                  Gerar sessão e QR Code
+                </button>
               )}
             </div>
 
@@ -103,13 +136,14 @@ export const PairingModal: React.FC<PairingModalProps> = ({
               <div className="flex gap-2">
                 <button
                   onClick={handleCopy}
-                  className="flex-1 py-2 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 border border-white/10 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 transition-colors"
+                  disabled={!controllerUrl}
+                  className="flex-1 py-2 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 border border-white/10 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 transition-colors"
                 >
                   <Copy className="w-3.5 h-3.5" />
                   {copied ? 'Link Copiado' : 'Copiar Link'}
                 </button>
                 <button
-                  onClick={onRenewCode}
+                  onClick={pairingCode ? onRenewCode : onEnsureSession}
                   className="py-2 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 border border-white/10 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 transition-colors"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
@@ -118,7 +152,8 @@ export const PairingModal: React.FC<PairingModalProps> = ({
               </div>
               <button
                 onClick={onOpenLocalController}
-                className="w-full py-2.5 px-4 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                disabled={!pairingCode}
+                className="w-full py-2.5 px-4 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 Abrir Controle Neste Dispositivo

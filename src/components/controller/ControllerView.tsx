@@ -9,6 +9,8 @@ import {
   Gamepad2,
   Grid,
   Home,
+  Maximize2,
+  Minimize2,
   Sliders,
   Vibrate,
   Wifi,
@@ -16,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { GAMES_CATALOG } from '../../data/games';
+import { useFullscreen } from '../../utils/useFullscreen';
 import type {
   AnalogVector,
   ControllerCustomization,
@@ -83,6 +86,7 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
   const [showCustomize, setShowCustomize] = useState(false);
   const [showGamePicker, setShowGamePicker] = useState(false);
   const [isPortrait, setIsPortrait] = useState(false);
+  const { isFullscreen, toggleFullscreen } = useFullscreen();
 
   const wsRef = useRef<WebSocket | null>(null);
   const playerTokenRef = useRef<string>('');
@@ -691,6 +695,13 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
           )}
 
           <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => toggleFullscreen()}
+              aria-label="Tela Cheia"
+              className="h-9 w-9 rounded-lg bg-slate-900 hover:bg-slate-800 border border-white/15 flex items-center justify-center text-sky-400"
+            >
+              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            </button>
             <button
               onClick={() => setShowCustomize(true)}
               aria-label="Personalizar Controle"

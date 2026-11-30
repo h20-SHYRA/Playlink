@@ -1,4 +1,4 @@
-export type AppViewMode = 'tv' | 'controller';
+export type AppViewMode = 'tv' | 'controller' | 'host';
 
 export type TVSection = 'home' | 'library' | 'external' | 'profiles' | 'settings';
 

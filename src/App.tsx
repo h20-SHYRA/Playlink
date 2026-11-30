@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ControllerView } from './components/controller/ControllerView';
+import { HostStreamerView } from './components/host/HostStreamerView';
 import { TVConsoleView } from './components/tv/TVConsoleView';
 import type {
   AppViewMode,
@@ -26,14 +27,16 @@ export default function App() {
   const urlMode = initialParams?.get('mode');
   const urlSession = initialParams?.get('session') || '';
 
-  const [viewMode, setViewMode] = useState<AppViewMode>(urlMode === 'controller' ? 'controller' : 'tv');
+  const [viewMode, setViewMode] = useState<AppViewMode>(
+    urlMode === 'controller' ? 'controller' : urlMode === 'host' ? 'host' : 'tv',
+  );
   const [controllerSessionCode, setControllerSessionCode] = useState<string>(urlSession);
 
   const [profiles, setProfiles] = useState<PlayerProfile[]>([]);
   const [history, setHistory] = useState<MatchHistoryEntry[]>([]);
   const [settings, setSettings] = useState<ConsoleSettings>(DEFAULT_SETTINGS);
   const [controllerLayouts, setControllerLayouts] = useState<Record<string, ControllerCustomization>>({});
-  const [showSplash, setShowSplash] = useState(urlMode !== 'controller');
+  const [showSplash, setShowSplash] = useState(urlMode !== 'controller' && urlMode !== 'host');
 
   useEffect(() => {
     if (!showSplash) return;
@@ -114,6 +117,18 @@ export default function App() {
       setControllerLayouts(updated);
     }
   };
+
+  if (viewMode === 'host') {
+    return (
+      <HostStreamerView
+        initialCode={controllerSessionCode}
+        onSwitchToTV={() => {
+          window.history.replaceState({}, '', '/');
+          setViewMode('tv');
+        }}
+      />
+    );
+  }
 
   if (viewMode === 'controller') {
     return (

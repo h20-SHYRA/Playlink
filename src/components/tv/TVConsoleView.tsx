@@ -6,6 +6,8 @@ import {
   Gamepad2,
   History,
   Info,
+  Maximize2,
+  Minimize2,
   Play,
   Plus,
   QrCode,
@@ -38,6 +40,7 @@ import type {
 } from '../../types/playlink';
 import { soundEngine } from '../../utils/audio';
 import { detectPlatformCompatibility } from '../../utils/compatibility';
+import { useFullscreen } from '../../utils/useFullscreen';
 import { GameCoverArt } from './GameCoverArt';
 import { PairingModal } from './PairingModal';
 
@@ -84,6 +87,7 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
   const wsRef = useRef<WebSocket | null>(null);
   const inputsRef = useRef<Record<number, ControllerInputState>>({});
   const compatibility: PlatformCompatibilityReport = useMemo(() => detectPlatformCompatibility(), []);
+  const { isFullscreen, toggleFullscreen } = useFullscreen();
 
   useEffect(() => {
     soundEngine.setConfig(settings.sfxEnabled, settings.audioVolume);
@@ -104,78 +108,80 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
     }
   }, [filteredGames.length, focusedIndex]);
 
-  // Create TV Session and connect WebSocket
-  useEffect(() => {
-    let active = true;
-    let ws: WebSocket | null = null;
+  const connectTVSocket = useCallback((sid: string, secret: string) => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.close();
+    }
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+    wsRef.current = ws;
 
-    const initSession = async () => {
-      try {
-        const res = await fetch('/api/sessions', { method: 'POST' });
-        const data = await res.json();
-        if (!active) return;
-        setSessionId(data.sessionId);
-        setPairingCode(data.pairingCode);
-        setHostSecret(data.hostSecret);
-        setExpiresAt(data.expiresAt);
-
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-        wsRef.current = ws;
-
-        ws.onopen = () => {
-          ws?.send(
-            JSON.stringify({
-              type: 'tv:register',
-              sessionId: data.sessionId,
-              hostSecret: data.hostSecret,
-            }),
-          );
-        };
-
-        ws.onmessage = (evt) => {
-          try {
-            const msg = JSON.parse(evt.data as string);
-            if (msg.type === 'session:state') {
-              setPlayers(Array.isArray(msg.players) ? msg.players : []);
-              if (msg.pairingCode) setPairingCode(msg.pairingCode);
-              if (msg.expiresAt) setExpiresAt(msg.expiresAt);
-              return;
-            }
-            if (msg.type === 'tv:player_input') {
-              inputsRef.current[msg.slot] = msg.input;
-              return;
-            }
-            if (msg.type === 'tv:launch_game') {
-              if (msg.gameId === null) {
-                setActiveGameId(null);
-              } else if (GAMES_CATALOG.some((g) => g.id === msg.gameId)) {
-                soundEngine.playLaunch();
-                setDetailGame(null);
-                setShowPairing(false);
-                setActiveGameId(msg.gameId);
-              }
-              return;
-            }
-            if (msg.type === 'tv:nav') {
-              handleTVNavCommand(msg.command as TVNavCommand);
-            }
-          } catch {
-            // ignore
-          }
-        };
-      } catch {
-        // ignore network bootstrap error
-      }
+    ws.onopen = () => {
+      ws.send(
+        JSON.stringify({
+          type: 'tv:register',
+          sessionId: sid,
+          hostSecret: secret,
+        }),
+      );
     };
 
-    initSession();
-    return () => {
-      active = false;
-      if (ws) ws.close();
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data as string);
+        if (msg.type === 'session:state') {
+          setPlayers(Array.isArray(msg.players) ? msg.players : []);
+          if (msg.pairingCode) setPairingCode(msg.pairingCode);
+          if (msg.expiresAt) setExpiresAt(msg.expiresAt);
+          return;
+        }
+        if (msg.type === 'tv:player_input') {
+          inputsRef.current[msg.slot] = msg.input;
+          return;
+        }
+        if (msg.type === 'tv:launch_game') {
+          if (msg.gameId === null) {
+            setActiveGameId(null);
+          } else if (GAMES_CATALOG.some((g) => g.id === msg.gameId)) {
+            soundEngine.playLaunch();
+            setDetailGame(null);
+            setShowPairing(false);
+            setActiveGameId(msg.gameId);
+          }
+          return;
+        }
+        if (msg.type === 'tv:nav') {
+          handleTVNavCommand(msg.command as TVNavCommand);
+        }
+      } catch {
+        // ignore
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const ensureSession = useCallback(async () => {
+    try {
+      const res = await fetch('/api/sessions', { method: 'POST' });
+      if (!res.ok) return;
+      const data = await res.json();
+      setSessionId(data.sessionId);
+      setPairingCode(data.pairingCode);
+      setHostSecret(data.hostSecret);
+      setExpiresAt(data.expiresAt);
+      connectTVSocket(data.sessionId, data.hostSecret);
+    } catch {
+      // retry silently on next check
+    }
+  }, [connectTVSocket]);
+
+  // Create TV Session and connect WebSocket
+  useEffect(() => {
+    ensureSession();
+    return () => {
+      if (wsRef.current) wsRef.current.close();
+    };
+  }, [ensureSession]);
 
   // Push TV UI state changes to connected controllers
   useEffect(() => {
@@ -366,12 +372,26 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
         ) : (
           <ExternalBridgeViewport
             game={activeGame}
+            pairingCode={pairingCode}
+            wsRef={wsRef}
             players={players}
             inputsRef={inputsRef}
             compatibility={compatibility}
+            isFullscreen={isFullscreen}
+            onToggleFullscreen={() => toggleFullscreen()}
             onTriggerHaptic={triggerHaptic}
             onExitGame={handleExitGame}
           />
+        )}
+
+        {!activeGame.isExternal && (
+          <button
+            onClick={() => toggleFullscreen()}
+            className="fixed bottom-5 right-6 z-50 px-3.5 py-2 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-white/15 text-xs font-medium text-white flex items-center gap-1.5 shadow-lg transition-colors"
+          >
+            {isFullscreen ? <Minimize2 className="w-4 h-4 text-sky-400" /> : <Maximize2 className="w-4 h-4 text-sky-400" />}
+            {isFullscreen ? 'Sair da Tela Cheia' : 'Tela Cheia'}
+          </button>
         )}
       </div>
     );
@@ -497,6 +517,13 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
                 >
                   <Smartphone className="w-4 h-4 text-sky-400" />
                   {players.length > 0 ? `${players.length} Controle(s) Ativo(s)` : `Código ${pairingCode || '------'}`}
+                </button>
+                <button
+                  onClick={() => toggleFullscreen()}
+                  className="px-4 py-3 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-white/10 text-slate-200 font-medium text-sm flex items-center gap-2 transition-colors whitespace-nowrap"
+                >
+                  {isFullscreen ? <Minimize2 className="w-4 h-4 text-sky-400" /> : <Maximize2 className="w-4 h-4 text-sky-400" />}
+                  {isFullscreen ? 'Sair da Tela Cheia' : 'Tela Cheia'}
                 </button>
               </div>
             </div>
@@ -1115,6 +1142,7 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
         players={players}
         onClose={() => setShowPairing(false)}
         onRenewCode={handleRenewCode}
+        onEnsureSession={ensureSession}
         onKickPlayer={handleKickPlayer}
         onOpenLocalController={() => onSwitchToControllerMode(pairingCode)}
       />

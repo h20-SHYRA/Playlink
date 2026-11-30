@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import express from 'express';
 import http from 'http';
 import path from 'path';
+import QRCode from 'qrcode';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import type {
@@ -44,6 +45,7 @@ interface PlaylinkSession {
   activeSection: TVSection;
   activeGameId: string | null;
   tvWs: WebSocket | null;
+  hostWs: WebSocket | null;
   controllers: Map<string, SessionController>;
 }
 
@@ -158,6 +160,7 @@ function createSession(): PlaylinkSession {
     activeSection: 'home',
     activeGameId: null,
     tvWs: null,
+    hostWs: null,
     controllers: new Map(),
   };
   sessionsById.set(sessionId, session);
@@ -198,6 +201,43 @@ async function startServer() {
 
   app.get('/api/state', (_req, res) => {
     res.json(playlinkStore.getAll());
+  });
+
+  app.get('/api/qr', async (req, res) => {
+    const rawCode = typeof req.query.code === 'string' ? req.query.code.replace(/\D/g, '').slice(0, 6) : '';
+    const rawMode = req.query.mode === 'host' ? 'host' : 'controller';
+    const rawOrigin = typeof req.query.origin === 'string' ? req.query.origin.trim() : '';
+
+    let targetOrigin = `${req.protocol}://${req.get('host')}`;
+    if (rawOrigin) {
+      try {
+        const parsed = new URL(rawOrigin);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          targetOrigin = parsed.origin;
+        }
+      } catch {
+        // Keep server origin fallback
+      }
+    }
+
+    if (rawCode.length !== 6) {
+      return res.status(400).send('Invalid pairing code');
+    }
+
+    const targetUrl = `${targetOrigin}/?mode=${rawMode}&session=${rawCode}`;
+    try {
+      const svg = await QRCode.toString(targetUrl, {
+        type: 'svg',
+        width: 240,
+        margin: 2,
+        color: { dark: '#070A10', light: '#FFFFFF' },
+      });
+      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(svg);
+    } catch {
+      return res.status(500).send('QR generation failed');
+    }
   });
 
   app.post('/api/sessions', (_req, res) => {
@@ -285,7 +325,7 @@ async function startServer() {
 
   wss.on('connection', (ws, req) => {
     const clientIp = req.socket.remoteAddress || 'unknown';
-    let boundRole: 'tv' | 'controller' | null = null;
+    let boundRole: 'tv' | 'controller' | 'host' | null = null;
     let boundSessionId: string | null = null;
     let boundPlayerId: string | null = null;
 
@@ -471,15 +511,17 @@ async function startServer() {
         if (!session || !ctrl) return;
 
         const cleanInput = sanitizeInput(msg.input);
+        const inputMsg = JSON.stringify({
+          type: 'tv:player_input',
+          playerId: ctrl.playerId,
+          slot: ctrl.slot,
+          input: cleanInput,
+        });
         if (session.tvWs && session.tvWs.readyState === WebSocket.OPEN) {
-          session.tvWs.send(
-            JSON.stringify({
-              type: 'tv:player_input',
-              playerId: ctrl.playerId,
-              slot: ctrl.slot,
-              input: cleanInput,
-            }),
-          );
+          session.tvWs.send(inputMsg);
+        }
+        if (session.hostWs && session.hostWs.readyState === WebSocket.OPEN) {
+          session.hostWs.send(inputMsg);
         }
         return;
       }
@@ -537,7 +579,47 @@ async function startServer() {
         return;
       }
 
-      // 10. Controller explicit leave
+      // 10. External Game Host Streamer joins via 6-digit pairingCode
+      if (type === 'host:join') {
+        const rawCode = typeof msg.pairingCode === 'string' ? msg.pairingCode.replace(/\D/g, '') : '';
+        const sid = sessionIdByCode.get(rawCode);
+        const session = sid ? sessionsById.get(sid) : undefined;
+        if (!session || session.expiresAt < Date.now()) {
+          ws.send(JSON.stringify({ type: 'error', message: 'Código de sessão não encontrado ou expirado.' }));
+          return;
+        }
+        boundRole = 'host';
+        boundSessionId = session.sessionId;
+        session.hostWs = ws;
+        ws.send(
+          JSON.stringify({
+            type: 'host:joined',
+            sessionId: session.sessionId,
+            activeGameId: session.activeGameId,
+          }),
+        );
+        if (session.tvWs && session.tvWs.readyState === WebSocket.OPEN) {
+          session.tvWs.send(JSON.stringify({ type: 'tv:host_status', connected: true }));
+        }
+        return;
+      }
+
+      // 11. WebRTC Signaling relay between External Host Streamer and TV
+      if (
+        (type === 'rtc:offer' || type === 'rtc:answer' || type === 'rtc:ice') &&
+        boundSessionId &&
+        (boundRole === 'host' || boundRole === 'tv')
+      ) {
+        const session = sessionsById.get(boundSessionId);
+        if (!session) return;
+        const target = boundRole === 'host' ? session.tvWs : session.hostWs;
+        if (target && target.readyState === WebSocket.OPEN) {
+          target.send(JSON.stringify({ type, payload: msg.payload }));
+        }
+        return;
+      }
+
+      // 12. Controller explicit leave
       if (type === 'controller:leave' && boundRole === 'controller' && boundSessionId && boundPlayerId) {
         const session = sessionsById.get(boundSessionId);
         if (session) {
@@ -554,6 +636,14 @@ async function startServer() {
         const session = sessionsById.get(boundSessionId);
         if (session && session.tvWs === ws) {
           session.tvWs = null;
+        }
+      } else if (boundRole === 'host' && boundSessionId) {
+        const session = sessionsById.get(boundSessionId);
+        if (session && session.hostWs === ws) {
+          session.hostWs = null;
+          if (session.tvWs && session.tvWs.readyState === WebSocket.OPEN) {
+            session.tvWs.send(JSON.stringify({ type: 'tv:host_status', connected: false }));
+          }
         }
       } else if (boundRole === 'controller' && boundSessionId && boundPlayerId) {
         const session = sessionsById.get(boundSessionId);
