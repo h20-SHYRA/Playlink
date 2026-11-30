@@ -22,7 +22,7 @@ interface HostStreamerViewProps {
   onSwitchToTV?: () => void;
 }
 
-const RTC_CONFIG: RTCConfiguration = {
+const DEFAULT_RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
 };
 
@@ -42,6 +42,12 @@ export const HostStreamerView: React.FC<HostStreamerViewProps> = ({
   const [rtcState, setRtcState] = useState<string>('Aguardando pareamento com a TV');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [layoutMode, setLayoutMode] = useState<HostLayoutMode>('both');
+  const [commandsForwarded, setCommandsForwarded] = useState(0);
+  const [outboundStats, setOutboundStats] = useState<{ fps: number | null; bitrateKbps: number | null; rttMs: number | null }>({
+    fps: null,
+    bitrateKbps: null,
+    rttMs: null,
+  });
   const [lastControllerInput, setLastControllerInput] = useState<{
     slot: number;
     input: ControllerInputState;
@@ -54,9 +60,11 @@ export const HostStreamerView: React.FC<HostStreamerViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const rtcConfigRef = useRef<RTCConfiguration>(DEFAULT_RTC_CONFIG);
   const streamRef = useRef<MediaStream | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const localObjectUrlRef = useRef<string | null>(null);
+  const prevBytesSentRef = useRef<{ bytes: number; ts: number } | null>(null);
 
   const supportsDisplayMedia =
     typeof navigator !== 'undefined' &&
@@ -110,7 +118,7 @@ export const HostStreamerView: React.FC<HostStreamerViewProps> = ({
       }
 
       closePeerConnection();
-      const pc = new RTCPeerConnection(RTC_CONFIG);
+      const pc = new RTCPeerConnection(rtcConfigRef.current);
       pcRef.current = pc;
 
       media.getTracks().forEach((track) => {
@@ -127,7 +135,10 @@ export const HostStreamerView: React.FC<HostStreamerViewProps> = ({
         if (pc.connectionState === 'connected') {
           setRtcState(`Transmitindo "${activeLabel}" ao vivo para Smart TV via WebRTC`);
         } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-          setRtcState(`Conexão WebRTC: ${pc.connectionState}`);
+          setRtcState(`Conexão WebRTC: ${pc.connectionState} · Tentando restaurar...`);
+          if (streamRef.current && ws.readyState === WebSocket.OPEN) {
+            pc.restartIce();
+          }
         }
       };
 
@@ -140,6 +151,59 @@ export const HostStreamerView: React.FC<HostStreamerViewProps> = ({
     [closePeerConnection],
   );
 
+  // Load configurable STUN / TURN servers + poll real WebRTC outbound stats
+  useEffect(() => {
+    fetch('/api/rtc-config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.iceServers)) {
+          rtcConfigRef.current = { iceServers: data.iceServers };
+        }
+      })
+      .catch(() => {});
+
+    const statsTimer = window.setInterval(async () => {
+      const pc = pcRef.current;
+      if (!pc || pc.connectionState !== 'connected') {
+        setOutboundStats({ fps: null, bitrateKbps: null, rttMs: null });
+        prevBytesSentRef.current = null;
+        return;
+      }
+      try {
+        const stats = await pc.getStats();
+        let fps: number | null = null;
+        let bitrateKbps: number | null = null;
+        let rttMs: number | null = null;
+
+        stats.forEach((report) => {
+          if (report.type === 'outbound-rtp' && report.kind === 'video') {
+            if (typeof report.framesPerSecond === 'number') {
+              fps = Math.round(report.framesPerSecond);
+            }
+            if (typeof report.bytesSent === 'number') {
+              const nowTs = report.timestamp || Date.now();
+              if (prevBytesSentRef.current) {
+                const dtSec = Math.max(0.2, (nowTs - prevBytesSentRef.current.ts) / 1000);
+                bitrateKbps = Math.round(((report.bytesSent - prevBytesSentRef.current.bytes) * 8) / dtSec / 1000);
+              }
+              prevBytesSentRef.current = { bytes: report.bytesSent, ts: nowTs };
+            }
+          }
+          if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+            if (typeof report.currentRoundTripTime === 'number') {
+              rttMs = Math.round(report.currentRoundTripTime * 1000);
+            }
+          }
+        });
+        setOutboundStats({ fps, bitrateKbps, rttMs });
+      } catch {
+        // ignore stats error
+      }
+    }, 1000);
+
+    return () => clearInterval(statsTimer);
+  }, []);
+
   const connectHostSocket = useCallback(
     async (code: string) => {
       const clean = code.replace(/\D/g, '').slice(0, 6);
@@ -150,11 +214,11 @@ export const HostStreamerView: React.FC<HostStreamerViewProps> = ({
       setErrorMsg(null);
 
       try {
-        const check = await fetch(`/api/sessions/validate/${clean}`);
+        const check = await fetch(`/api/sessions/validate/${clean}`, { cache: 'no-store' });
         if (!check.ok) {
           setWsConnected(false);
           setErrorMsg(
-            'Sessão não encontrada neste endereço. Verifique se a TV e o celular estão usando o mesmo link (ex: ambos no link público ais-pre) e se o código está ativo.',
+            'Sessão não encontrada ou expirada neste endereço. Verifique se a TV e este dispositivo estão na mesma URL pública.',
           );
           return;
         }
@@ -194,6 +258,7 @@ export const HostStreamerView: React.FC<HostStreamerViewProps> = ({
           }
           if (msg.type === 'tv:player_input') {
             setLastControllerInput({ slot: msg.slot, input: msg.input });
+            setCommandsForwarded((c) => c + 1);
             return;
           }
           if (msg.type === 'rtc:answer' && pcRef.current && msg.payload) {
@@ -528,9 +593,9 @@ export const HostStreamerView: React.FC<HostStreamerViewProps> = ({
                   <span>Telemetria Recebida</span>
                 </div>
                 {lastControllerInput ? (
-                  <div className="font-mono-tabular text-slate-300 space-y-1.5">
+                  <div className="font-mono-tabular text-slate-300 space-y-1">
                     <div>
-                      Slot P{lastControllerInput.slot}
+                      Slot P{lastControllerInput.slot} · Comandos: {commandsForwarded}
                     </div>
                     <div>
                       Esq: ({lastControllerInput.input.leftStick.x.toFixed(2)},{' '}
@@ -541,6 +606,13 @@ export const HostStreamerView: React.FC<HostStreamerViewProps> = ({
                 ) : (
                   <div className="text-slate-500 leading-relaxed">
                     Use o controle virtual abaixo ou outro smartphone para enviar comandos à TV.
+                  </div>
+                )}
+                {streaming && (
+                  <div className="mt-3 pt-2.5 border-t border-white/10 font-mono-tabular text-[11px] text-slate-300 space-y-1">
+                    <div>FPS: {outboundStats.fps !== null ? outboundStats.fps : '—'}</div>
+                    <div>Bitrate: {outboundStats.bitrateKbps !== null ? `${outboundStats.bitrateKbps} kbps` : '—'}</div>
+                    <div>RTT: {outboundStats.rttMs !== null ? `${outboundStats.rttMs} ms` : '—'}</div>
                   </div>
                 )}
               </div>

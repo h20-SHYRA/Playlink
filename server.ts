@@ -8,6 +8,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import type {
   ConnectedPlayer,
   ControllerInputState,
+  PersistedSessionRecord,
   TVNavCommand,
   TVSection,
 } from './src/types/playlink.ts';
@@ -21,6 +22,8 @@ const PLAYER_COLORS: Record<1 | 2 | 3 | 4, string> = {
 };
 
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const DISCONNECTED_PLAYER_GRACE_MS = 10 * 60 * 1000; // 10 minutes
+const MAX_WS_CLIENTS = 250;
 
 interface SessionController {
   playerId: string;
@@ -31,6 +34,7 @@ interface SessionController {
   deviceLabel: string;
   latencyMs: number;
   joinedAt: number;
+  disconnectedAt?: number;
   profileId?: string;
   ws: WebSocket | null;
   connected: boolean;
@@ -40,6 +44,7 @@ interface PlaylinkSession {
   sessionId: string;
   pairingCode: string;
   hostSecret: string;
+  tvName: string;
   createdAt: number;
   expiresAt: number;
   activeSection: TVSection;
@@ -51,10 +56,74 @@ interface PlaylinkSession {
 
 const sessionsById = new Map<string, PlaylinkSession>();
 const sessionIdByCode = new Map<string, string>();
+const expiredCodes = new Set<string>();
 const pairingAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
 
+function safeEqual(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function hydratePersistedSessions() {
+  const saved = playlinkStore.getActiveSessions();
+  for (const rec of saved) {
+    const controllers = new Map<string, SessionController>();
+    for (const c of rec.controllers || []) {
+      controllers.set(c.playerId, {
+        ...c,
+        ws: null,
+        connected: false,
+        disconnectedAt: Date.now(),
+      });
+    }
+    const session: PlaylinkSession = {
+      sessionId: rec.sessionId,
+      pairingCode: rec.pairingCode,
+      hostSecret: rec.hostSecret,
+      tvName: rec.tvName || 'Smart TV PLAYLINK',
+      createdAt: rec.createdAt,
+      expiresAt: rec.expiresAt,
+      activeSection: rec.activeSection || 'home',
+      activeGameId: rec.activeGameId ?? null,
+      tvWs: null,
+      hostWs: null,
+      controllers,
+    };
+    sessionsById.set(session.sessionId, session);
+    sessionIdByCode.set(session.pairingCode, session.sessionId);
+  }
+}
+
+function persistSession(session: PlaylinkSession, immediate = false) {
+  const record: PersistedSessionRecord = {
+    sessionId: session.sessionId,
+    pairingCode: session.pairingCode,
+    hostSecret: session.hostSecret,
+    tvName: session.tvName,
+    createdAt: session.createdAt,
+    expiresAt: session.expiresAt,
+    activeSection: session.activeSection,
+    activeGameId: session.activeGameId,
+    controllers: Array.from(session.controllers.values()).map((c) => ({
+      playerId: c.playerId,
+      playerToken: c.playerToken,
+      slot: c.slot,
+      name: c.name,
+      color: c.color,
+      deviceLabel: c.deviceLabel,
+      latencyMs: c.latencyMs,
+      joinedAt: c.joinedAt,
+      profileId: c.profileId,
+    })),
+  };
+  playlinkStore.upsertSession(record, immediate);
+}
+
 function generatePairingCode(): string {
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 30; i++) {
     const code = String(crypto.randomInt(100000, 999999));
     if (!sessionIdByCode.has(code)) {
       return code;
@@ -109,6 +178,75 @@ function sanitizeText(val: unknown, fallback: string, maxLen = 24): string {
   return cleaned || fallback;
 }
 
+function parseValidOrigin(candidate?: string): string | null {
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate.trim());
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname) {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function isHostPrivateOrDev(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    h.startsWith('ais-dev-') ||
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '0.0.0.0' ||
+    h.endsWith('.local')
+  );
+}
+
+function resolvePublicOrigin(req: express.Request): {
+  publicOrigin: string;
+  requestOrigin: string;
+  isPrivateOrigin: boolean;
+  configuredExplicitly: boolean;
+} {
+  const forwardedProto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
+  const forwardedHost = (req.get('x-forwarded-host') || req.get('host') || 'localhost:3000').split(',')[0].trim();
+  const requestOrigin = parseValidOrigin(`${forwardedProto}://${forwardedHost}`) || `http://${forwardedHost}`;
+
+  const settingsOrigin = parseValidOrigin(playlinkStore.getAll().settings.publicBaseUrl);
+  const envPublicOrigin =
+    parseValidOrigin(process.env.PLAYLINK_PUBLIC_URL) || parseValidOrigin(process.env.PUBLIC_URL);
+  const appUrlOrigin = parseValidOrigin(process.env.APP_URL);
+
+  const explicit = settingsOrigin || envPublicOrigin || null;
+  let chosenOrigin = explicit || requestOrigin;
+
+  if (!explicit && appUrlOrigin) {
+    try {
+      const appHost = new URL(appUrlOrigin).hostname;
+      const reqHost = new URL(requestOrigin).hostname;
+      if (!isHostPrivateOrDev(appHost) && isHostPrivateOrDev(reqHost)) {
+        chosenOrigin = appUrlOrigin;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  let isPrivateOrigin = false;
+  try {
+    isPrivateOrigin = isHostPrivateOrDev(new URL(chosenOrigin).hostname);
+  } catch {
+    isPrivateOrigin = true;
+  }
+
+  return {
+    publicOrigin: chosenOrigin,
+    requestOrigin,
+    isPrivateOrigin,
+    configuredExplicitly: Boolean(explicit),
+  };
+}
+
 function getPublicPlayers(session: PlaylinkSession): ConnectedPlayer[] {
   return Array.from(session.controllers.values())
     .sort((a, b) => a.slot - b.slot)
@@ -131,6 +269,8 @@ function broadcastSessionState(session: PlaylinkSession) {
     sessionId: session.sessionId,
     pairingCode: session.pairingCode,
     expiresAt: session.expiresAt,
+    tvName: session.tvName,
+    tvOnline: Boolean(session.tvWs && session.tvWs.readyState === WebSocket.OPEN),
     activeSection: session.activeSection,
     activeGameId: session.activeGameId,
     players: getPublicPlayers(session),
@@ -149,7 +289,7 @@ function broadcastSessionState(session: PlaylinkSession) {
   }
 }
 
-function createSession(): PlaylinkSession {
+function createSession(tvName = 'Smart TV PLAYLINK'): PlaylinkSession {
   const sessionId = crypto.randomUUID();
   const pairingCode = generatePairingCode();
   const hostSecret = crypto.randomBytes(24).toString('hex');
@@ -158,6 +298,7 @@ function createSession(): PlaylinkSession {
     sessionId,
     pairingCode,
     hostSecret,
+    tvName: sanitizeText(tvName, 'Smart TV PLAYLINK', 32),
     createdAt: now,
     expiresAt: now + SESSION_TTL_MS,
     activeSection: 'home',
@@ -168,6 +309,8 @@ function createSession(): PlaylinkSession {
   };
   sessionsById.set(sessionId, session);
   sessionIdByCode.set(pairingCode, sessionId);
+  expiredCodes.delete(pairingCode);
+  persistSession(session, true);
   return session;
 }
 
@@ -179,22 +322,54 @@ function checkRateLimit(ip: string): boolean {
     return true;
   }
   entry.count += 1;
-  return entry.count <= 40;
+  return entry.count <= 60;
 }
 
-// Cleanup expired sessions periodically
+function buildIceServers(): RTCIceServer[] {
+  const servers: RTCIceServer[] = [
+    { urls: process.env.STUN_URL?.trim() || 'stun:stun.l.google.com:19302' },
+  ];
+  const turnUrl = process.env.TURN_URL?.trim();
+  if (turnUrl) {
+    const turnServer: RTCIceServer = { urls: turnUrl };
+    if (process.env.TURN_USERNAME) turnServer.username = process.env.TURN_USERNAME;
+    if (process.env.TURN_CREDENTIAL) turnServer.credential = process.env.TURN_CREDENTIAL;
+    servers.push(turnServer);
+  }
+  return servers;
+}
+
+// Cleanup expired sessions & stale disconnected players periodically
 setInterval(() => {
   const now = Date.now();
   for (const [id, session] of sessionsById.entries()) {
     if (session.expiresAt < now) {
+      expiredCodes.add(session.pairingCode);
       sessionIdByCode.delete(session.pairingCode);
       sessionsById.delete(id);
+      playlinkStore.deleteSession(id);
+      continue;
+    }
+
+    let removedAny = false;
+    for (const [pid, ctrl] of session.controllers.entries()) {
+      if (!ctrl.connected && ctrl.disconnectedAt && now - ctrl.disconnectedAt > DISCONNECTED_PLAYER_GRACE_MS) {
+        session.controllers.delete(pid);
+        removedAny = true;
+      }
+    }
+    if (removedAny) {
+      persistSession(session);
+      broadcastSessionState(session);
     }
   }
-}, 60_000);
+}, 30_000);
 
 async function startServer() {
+  hydratePersistedSessions();
+
   const app = express();
+  app.set('trust proxy', true);
   app.use(express.json({ limit: '256kb' }));
 
   // REST API Routes
@@ -206,28 +381,33 @@ async function startServer() {
     res.json(playlinkStore.getAll());
   });
 
+  app.get('/api/public-config', (req, res) => {
+    res.json(resolvePublicOrigin(req));
+  });
+
+  app.get('/api/rtc-config', (_req, res) => {
+    res.json({ iceServers: buildIceServers() });
+  });
+
   app.get('/api/qr', async (req, res) => {
     const rawCode = typeof req.query.code === 'string' ? req.query.code.replace(/\D/g, '').slice(0, 6) : '';
     const rawMode = req.query.mode === 'host' ? 'host' : 'controller';
     const rawOrigin = typeof req.query.origin === 'string' ? req.query.origin.trim() : '';
 
-    let targetOrigin = `${req.protocol}://${req.get('host')}`;
-    if (rawOrigin) {
-      try {
-        const parsed = new URL(rawOrigin);
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-          targetOrigin = parsed.origin;
-        }
-      } catch {
-        // Keep server origin fallback
-      }
-    }
-
-    if (rawCode.length !== 6) {
+    if (!/^\d{6}$/.test(rawCode)) {
       return res.status(400).send('Invalid pairing code');
     }
 
+    const sid = sessionIdByCode.get(rawCode);
+    const session = sid ? sessionsById.get(sid) : undefined;
+    if (!session || session.expiresAt < Date.now()) {
+      return res.status(410).send('Session inactive or expired');
+    }
+
+    const originInfo = resolvePublicOrigin(req);
+    const targetOrigin = parseValidOrigin(rawOrigin) || originInfo.publicOrigin;
     const targetUrl = `${targetOrigin}/?mode=${rawMode}&session=${rawCode}`;
+
     try {
       const svg = await QRCode.toString(targetUrl, {
         type: 'svg',
@@ -243,27 +423,66 @@ async function startServer() {
     }
   });
 
-  app.post('/api/sessions', (_req, res) => {
-    const session = createSession();
+  app.post('/api/sessions', (req, res) => {
+    const { tvName, existingSessionId, existingHostSecret } = req.body || {};
+    let session: PlaylinkSession | undefined;
+
+    if (typeof existingSessionId === 'string' && typeof existingHostSecret === 'string') {
+      const existing = sessionsById.get(existingSessionId);
+      if (existing && existing.expiresAt > Date.now() && safeEqual(existing.hostSecret, existingHostSecret)) {
+        existing.expiresAt = Date.now() + SESSION_TTL_MS;
+        if (typeof tvName === 'string' && tvName.trim()) {
+          existing.tvName = sanitizeText(tvName, existing.tvName, 32);
+        }
+        persistSession(existing);
+        session = existing;
+      }
+    }
+
+    if (!session) {
+      session = createSession(typeof tvName === 'string' ? tvName : 'Smart TV PLAYLINK');
+    }
+
+    const originInfo = resolvePublicOrigin(req);
     res.json({
       sessionId: session.sessionId,
       pairingCode: session.pairingCode,
       hostSecret: session.hostSecret,
+      tvName: session.tvName,
       expiresAt: session.expiresAt,
+      ...originInfo,
     });
   });
 
   app.get('/api/sessions/validate/:code', (req, res) => {
     const rawCode = String(req.params.code || '').replace(/\D/g, '').slice(0, 6);
+    if (!/^\d{6}$/.test(rawCode)) {
+      return res.status(400).json({ valid: false, reason: 'INVALID_FORMAT' });
+    }
     const sid = sessionIdByCode.get(rawCode);
     const session = sid ? sessionsById.get(sid) : undefined;
-    if (!session || session.expiresAt < Date.now()) {
-      return res.status(404).json({ valid: false });
+    if (!session) {
+      if (expiredCodes.has(rawCode)) {
+        return res.status(410).json({ valid: false, expired: true, reason: 'EXPIRED' });
+      }
+      return res.status(404).json({ valid: false, reason: 'NOT_FOUND' });
+    }
+    if (session.expiresAt < Date.now()) {
+      expiredCodes.add(rawCode);
+      sessionIdByCode.delete(rawCode);
+      sessionsById.delete(session.sessionId);
+      playlinkStore.deleteSession(session.sessionId);
+      return res.status(410).json({ valid: false, expired: true, reason: 'EXPIRED' });
     }
     return res.json({
       valid: true,
+      sessionId: session.sessionId,
+      pairingCode: session.pairingCode,
+      tvName: session.tvName,
+      expiresAt: session.expiresAt,
       activeGameId: session.activeGameId,
-      playersCount: session.controllers.size,
+      activeSection: session.activeSection,
+      playersCount: Array.from(session.controllers.values()).filter((c) => c.connected).length,
       tvOnline: Boolean(session.tvWs && session.tvWs.readyState === WebSocket.OPEN),
     });
   });
@@ -271,7 +490,7 @@ async function startServer() {
   app.post('/api/sessions/renew', (req, res) => {
     const { sessionId, hostSecret } = req.body || {};
     const existing = typeof sessionId === 'string' ? sessionsById.get(sessionId) : undefined;
-    if (!existing || existing.hostSecret !== hostSecret) {
+    if (!existing || !safeEqual(existing.hostSecret, String(hostSecret || ''))) {
       return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
     }
     sessionIdByCode.delete(existing.pairingCode);
@@ -279,12 +498,36 @@ async function startServer() {
     existing.pairingCode = newCode;
     existing.expiresAt = Date.now() + SESSION_TTL_MS;
     sessionIdByCode.set(newCode, existing.sessionId);
+    expiredCodes.delete(newCode);
+    persistSession(existing, true);
     broadcastSessionState(existing);
+    const originInfo = resolvePublicOrigin(req);
     return res.json({
       sessionId: existing.sessionId,
       pairingCode: existing.pairingCode,
+      tvName: existing.tvName,
       expiresAt: existing.expiresAt,
+      ...originInfo,
     });
+  });
+
+  app.post('/api/sessions/end', (req, res) => {
+    const { sessionId, hostSecret } = req.body || {};
+    const existing = typeof sessionId === 'string' ? sessionsById.get(sessionId) : undefined;
+    if (!existing || !safeEqual(existing.hostSecret, String(hostSecret || ''))) {
+      return res.status(401).json({ error: 'Sessão inválida.' });
+    }
+    expiredCodes.add(existing.pairingCode);
+    sessionIdByCode.delete(existing.pairingCode);
+    sessionsById.delete(existing.sessionId);
+    playlinkStore.deleteSession(existing.sessionId);
+    for (const ctrl of existing.controllers.values()) {
+      if (ctrl.ws && ctrl.ws.readyState === WebSocket.OPEN) {
+        ctrl.ws.send(JSON.stringify({ type: 'controller:kicked', reason: 'Sessão encerrada pela Smart TV.' }));
+        ctrl.ws.close();
+      }
+    }
+    return res.json({ ok: true });
   });
 
   app.post('/api/profiles', (req, res) => {
@@ -319,7 +562,10 @@ async function startServer() {
     const entry = playlinkStore.recordMatch({
       gameId: sanitizeText(gameId, 'unknown', 64),
       gameTitle: sanitizeText(gameTitle, 'Jogo PLAYLINK', 64),
-      executionMode: executionMode === 'webgl' || executionMode === 'cloud' || executionMode === 'external-bridge' ? executionMode : 'html5',
+      executionMode:
+        executionMode === 'webgl' || executionMode === 'cloud' || executionMode === 'external-bridge'
+          ? executionMode
+          : 'html5',
       players: cleanPlayers,
       durationSec: Math.max(1, Math.round(Number(durationSec) || 10)),
     });
@@ -339,15 +585,56 @@ async function startServer() {
   const server = http.createServer(app);
 
   // Real-time WebSocket server attached on /ws
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
 
-  wss.on('connection', (ws, req) => {
-    const clientIp = req.socket.remoteAddress || 'unknown';
+  type AliveWebSocket = WebSocket & { isAlive?: boolean };
+
+  const wsHeartbeat = setInterval(() => {
+    wss.clients.forEach((client) => {
+      const sock = client as AliveWebSocket;
+      if (sock.isAlive === false) {
+        sock.terminate();
+        return;
+      }
+      sock.isAlive = false;
+      sock.ping();
+    });
+  }, 20_000);
+
+  wss.on('close', () => clearInterval(wsHeartbeat));
+
+  wss.on('connection', (rawWs, req) => {
+    if (wss.clients.size > MAX_WS_CLIENTS) {
+      rawWs.close(1013, 'Server busy');
+      return;
+    }
+
+    const ws = rawWs as AliveWebSocket;
+    ws.isAlive = true;
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
+
+    const clientIp = (req.headers['x-forwarded-for']?.toString().split(',')[0] || req.socket.remoteAddress || 'unknown').trim();
     let boundRole: 'tv' | 'controller' | 'host' | null = null;
     let boundSessionId: string | null = null;
     let boundPlayerId: string | null = null;
 
+    // Per-socket message rate limiter (1s sliding window)
+    let msgWindowStart = Date.now();
+    let msgWindowCount = 0;
+
     ws.on('message', (rawBuf) => {
+      const now = Date.now();
+      if (now - msgWindowStart > 1000) {
+        msgWindowStart = now;
+        msgWindowCount = 0;
+      }
+      msgWindowCount += 1;
+      if (msgWindowCount > 160) {
+        return; // Drop excess flood frames cleanly
+      }
+
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(rawBuf.toString('utf-8')) as Record<string, unknown>;
@@ -356,20 +643,28 @@ async function startServer() {
       }
 
       const type = msg.type;
+      if (typeof type !== 'string') return;
 
       // 1. TV registers its session
       if (type === 'tv:register') {
         const sid = typeof msg.sessionId === 'string' ? msg.sessionId : '';
         const secret = typeof msg.hostSecret === 'string' ? msg.hostSecret : '';
         const session = sessionsById.get(sid);
-        if (!session || session.hostSecret !== secret) {
-          ws.send(JSON.stringify({ type: 'error', message: 'Sessão de TV não autorizada.' }));
+        if (!session || !safeEqual(session.hostSecret, secret)) {
+          ws.send(JSON.stringify({ type: 'error', code: 'INVALID_SESSION', message: 'Sessão de TV inválida ou expirada.' }));
           return;
+        }
+        if (session.tvWs && session.tvWs !== ws && session.tvWs.readyState === WebSocket.OPEN) {
+          session.tvWs.close();
         }
         boundRole = 'tv';
         boundSessionId = session.sessionId;
         session.tvWs = ws;
+        if (typeof msg.tvName === 'string' && msg.tvName.trim()) {
+          session.tvName = sanitizeText(msg.tvName, session.tvName, 32);
+        }
         session.expiresAt = Date.now() + SESSION_TTL_MS;
+        persistSession(session);
         broadcastSessionState(session);
         return;
       }
@@ -378,12 +673,14 @@ async function startServer() {
       if (type === 'tv:state' && boundRole === 'tv' && boundSessionId) {
         const session = sessionsById.get(boundSessionId);
         if (!session) return;
-        if (typeof msg.activeSection === 'string') {
+        const allowedSections: TVSection[] = ['home', 'library', 'external', 'profiles', 'settings'];
+        if (typeof msg.activeSection === 'string' && allowedSections.includes(msg.activeSection as TVSection)) {
           session.activeSection = msg.activeSection as TVSection;
         }
         if (msg.activeGameId === null || typeof msg.activeGameId === 'string') {
-          session.activeGameId = msg.activeGameId;
+          session.activeGameId = msg.activeGameId === null ? null : sanitizeText(msg.activeGameId, '', 64);
         }
+        persistSession(session);
         broadcastSessionState(session);
         return;
       }
@@ -418,6 +715,7 @@ async function startServer() {
             ctrl.ws.close();
           }
           session.controllers.delete(pid);
+          persistSession(session, true);
           broadcastSessionState(session);
         }
         return;
@@ -426,14 +724,54 @@ async function startServer() {
       // 5. Smartphone Controller joins via 6-digit pairingCode
       if (type === 'controller:join') {
         if (!checkRateLimit(clientIp)) {
-          ws.send(JSON.stringify({ type: 'error', message: 'Muitas tentativas de pareamento. Aguarde alguns segundos.' }));
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              code: 'RATE_LIMITED',
+              message: 'Muitas tentativas de pareamento. Aguarde alguns segundos.',
+            }),
+          );
           return;
         }
         const rawCode = typeof msg.pairingCode === 'string' ? msg.pairingCode.replace(/\D/g, '') : '';
+        if (!/^\d{6}$/.test(rawCode)) {
+          ws.send(JSON.stringify({ type: 'error', code: 'INVALID_CODE', message: 'Código de sessão deve ter 6 dígitos.' }));
+          return;
+        }
         const sid = sessionIdByCode.get(rawCode);
         const session = sid ? sessionsById.get(sid) : undefined;
-        if (!session || session.expiresAt < Date.now()) {
-          ws.send(JSON.stringify({ type: 'error', message: 'Código de sessão não encontrado ou expirado.' }));
+        if (!session) {
+          if (expiredCodes.has(rawCode)) {
+            ws.send(
+              JSON.stringify({
+                type: 'error',
+                code: 'SESSION_EXPIRED',
+                message: 'Esta sessão expirou. Gere um novo QR Code na televisão.',
+              }),
+            );
+          } else {
+            ws.send(
+              JSON.stringify({
+                type: 'error',
+                code: 'SESSION_NOT_FOUND',
+                message: 'Código de sessão não encontrado. Verifique se o endereço e o código correspondem à TV.',
+              }),
+            );
+          }
+          return;
+        }
+        if (session.expiresAt < Date.now()) {
+          expiredCodes.add(rawCode);
+          sessionIdByCode.delete(rawCode);
+          sessionsById.delete(session.sessionId);
+          playlinkStore.deleteSession(session.sessionId);
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              code: 'SESSION_EXPIRED',
+              message: 'Sessão expirada. Gere um novo QR Code na Smart TV.',
+            }),
+          );
           return;
         }
 
@@ -449,10 +787,16 @@ async function startServer() {
         }
 
         if (existingCtrl) {
+          // Close any stale socket to prevent duplicate active connections
+          if (existingCtrl.ws && existingCtrl.ws !== ws && existingCtrl.ws.readyState === WebSocket.OPEN) {
+            existingCtrl.ws.terminate();
+          }
           existingCtrl.ws = ws;
           existingCtrl.connected = true;
+          existingCtrl.disconnectedAt = undefined;
           existingCtrl.name = sanitizeText(msg.name, existingCtrl.name);
           existingCtrl.deviceLabel = sanitizeText(msg.deviceLabel, existingCtrl.deviceLabel, 32);
+          session.expiresAt = Date.now() + SESSION_TTL_MS;
           boundRole = 'controller';
           boundSessionId = session.sessionId;
           boundPlayerId = existingCtrl.playerId;
@@ -465,10 +809,26 @@ async function startServer() {
               slot: existingCtrl.slot,
               color: existingCtrl.color,
               name: existingCtrl.name,
+              tvName: session.tvName,
+              tvOnline: Boolean(session.tvWs && session.tvWs.readyState === WebSocket.OPEN),
+              activeSection: session.activeSection,
+              activeGameId: session.activeGameId,
+              expiresAt: session.expiresAt,
             }),
           );
+          persistSession(session, true);
           broadcastSessionState(session);
           return;
+        }
+
+        // Prune disconnected stale slots first if session appears full
+        if (session.controllers.size >= 4) {
+          for (const [pid, c] of session.controllers.entries()) {
+            if (!c.connected) {
+              session.controllers.delete(pid);
+              break;
+            }
+          }
         }
 
         // Find available slot 1..4
@@ -482,7 +842,13 @@ async function startServer() {
         }
 
         if (!freeSlot) {
-          ws.send(JSON.stringify({ type: 'error', message: 'Sessão cheia (máximo de 4 controles simultâneos).' }));
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              code: 'SESSION_FULL',
+              message: 'Sessão cheia (máximo de 4 controles simultâneos).',
+            }),
+          );
           return;
         }
 
@@ -516,23 +882,32 @@ async function startServer() {
             slot: ctrl.slot,
             color: ctrl.color,
             name: ctrl.name,
+            tvName: session.tvName,
+            tvOnline: Boolean(session.tvWs && session.tvWs.readyState === WebSocket.OPEN),
+            activeSection: session.activeSection,
+            activeGameId: session.activeGameId,
+            expiresAt: session.expiresAt,
           }),
         );
+        persistSession(session, true);
         broadcastSessionState(session);
         return;
       }
 
-      // 6. Real-time controller input stream -> relay immediately to TV
+      // 6. Real-time controller input stream -> relay immediately to TV and external Host executor
       if (type === 'controller:input' && boundRole === 'controller' && boundSessionId && boundPlayerId) {
         const session = sessionsById.get(boundSessionId);
         const ctrl = session?.controllers.get(boundPlayerId);
         if (!session || !ctrl) return;
 
         const cleanInput = sanitizeInput(msg.input);
+        const seq = typeof msg.seq === 'number' ? msg.seq : undefined;
         const inputMsg = JSON.stringify({
           type: 'tv:player_input',
           playerId: ctrl.playerId,
           slot: ctrl.slot,
+          seq,
+          activeGameId: session.activeGameId,
           input: cleanInput,
         });
         if (session.tvWs && session.tvWs.readyState === WebSocket.OPEN) {
@@ -540,6 +915,9 @@ async function startServer() {
         }
         if (session.hostWs && session.hostWs.readyState === WebSocket.OPEN) {
           session.hostWs.send(inputMsg);
+        }
+        if (typeof seq === 'number' && seq % 15 === 0) {
+          ws.send(JSON.stringify({ type: 'controller:input_ack', seq }));
         }
         return;
       }
@@ -593,18 +971,32 @@ async function startServer() {
         if (ctrl && typeof msg.lastLatencyMs === 'number') {
           ctrl.latencyMs = Math.max(1, Math.min(999, Math.round(msg.lastLatencyMs)));
         }
-        ws.send(JSON.stringify({ type: 'controller:pong', clientSentAt: msg.clientSentAt, serverTime: Date.now() }));
+        ws.send(
+          JSON.stringify({
+            type: 'controller:pong',
+            clientSentAt: msg.clientSentAt,
+            serverTime: Date.now(),
+            tvOnline: Boolean(session?.tvWs && session.tvWs.readyState === WebSocket.OPEN),
+          }),
+        );
         return;
       }
 
       // 10. External Game Host Streamer joins via 6-digit pairingCode
       if (type === 'host:join') {
+        if (!checkRateLimit(clientIp)) {
+          ws.send(JSON.stringify({ type: 'error', code: 'RATE_LIMITED', message: 'Aguarde alguns segundos.' }));
+          return;
+        }
         const rawCode = typeof msg.pairingCode === 'string' ? msg.pairingCode.replace(/\D/g, '') : '';
         const sid = sessionIdByCode.get(rawCode);
         const session = sid ? sessionsById.get(sid) : undefined;
         if (!session || session.expiresAt < Date.now()) {
-          ws.send(JSON.stringify({ type: 'error', message: 'Código de sessão não encontrado ou expirado.' }));
+          ws.send(JSON.stringify({ type: 'error', code: 'SESSION_NOT_FOUND', message: 'Código de sessão não encontrado ou expirado.' }));
           return;
+        }
+        if (session.hostWs && session.hostWs !== ws && session.hostWs.readyState === WebSocket.OPEN) {
+          session.hostWs.close();
         }
         boundRole = 'host';
         boundSessionId = session.sessionId;
@@ -614,6 +1006,8 @@ async function startServer() {
             type: 'host:joined',
             sessionId: session.sessionId,
             pairingCode: session.pairingCode,
+            tvName: session.tvName,
+            tvOnline: Boolean(session.tvWs && session.tvWs.readyState === WebSocket.OPEN),
             activeGameId: session.activeGameId,
             players: getPublicPlayers(session),
           }),
@@ -624,7 +1018,7 @@ async function startServer() {
         return;
       }
 
-      // 10b. TV requests a fresh WebRTC offer from connected Host (e.g. viewport mounted late)
+      // 10b. TV requests a fresh WebRTC offer from connected Host
       if (type === 'tv:request_offer' && boundRole === 'tv' && boundSessionId) {
         const session = sessionsById.get(boundSessionId);
         if (session?.hostWs && session.hostWs.readyState === WebSocket.OPEN) {
@@ -672,6 +1066,7 @@ async function startServer() {
         const session = sessionsById.get(boundSessionId);
         if (session) {
           session.controllers.delete(boundPlayerId);
+          persistSession(session, true);
           broadcastSessionState(session);
         }
         boundSessionId = null;
@@ -684,13 +1079,14 @@ async function startServer() {
         const session = sessionsById.get(boundSessionId);
         if (session && session.tvWs === ws) {
           session.tvWs = null;
+          broadcastSessionState(session);
         }
       } else if (boundRole === 'host' && boundSessionId) {
         const session = sessionsById.get(boundSessionId);
         if (session && session.hostWs === ws) {
           session.hostWs = null;
           if (session.tvWs && session.tvWs.readyState === WebSocket.OPEN) {
-            session.tvWs.send(JSON.stringify({ type: 'tv:host_status', connected: false }));
+            session.tvWs.send(JSON.stringify({ type: 'tv:host_status', connected: false, streaming: false }));
           }
         }
       } else if (boundRole === 'controller' && boundSessionId && boundPlayerId) {
@@ -699,6 +1095,8 @@ async function startServer() {
         if (session && ctrl && ctrl.ws === ws) {
           ctrl.connected = false;
           ctrl.ws = null;
+          ctrl.disconnectedAt = Date.now();
+          persistSession(session);
           broadcastSessionState(session);
         }
       }

@@ -1,0 +1,97 @@
+{
+  "profiles": [
+    {
+      "id": "prof-1",
+      "name": "Jogador 1",
+      "avatarColor": "#00D4FF",
+      "avatarInitials": "J1",
+      "gamesPlayed": 15,
+      "totalMinutes": 186,
+      "favoriteCategory": "Corrida",
+      "highScores": {
+        "apex-velocity": 14200,
+        "stellar-vanguard": 8650,
+        "cyber-arena": 7
+      }
+    },
+    {
+      "id": "prof-2",
+      "name": "Convidado Pro",
+      "avatarColor": "#FF4D6D",
+      "avatarInitials": "CP",
+      "gamesPlayed": 9,
+      "totalMinutes": 112,
+      "favoriteCategory": "Esportes",
+      "highScores": {
+        "cyber-arena": 5,
+        "neon-drift": 4800
+      }
+    }
+  ],
+  "history": [
+    {
+      "gameId": "apex-velocity",
+      "gameTitle": "Apex Velocity 3D",
+      "executionMode": "webgl",
+      "players": [
+        {
+          "name": "Jogador 1",
+          "slot": 1,
+          "score": 4993
+        }
+      ],
+      "durationSec": 29,
+      "id": "hist-1796063260589",
+      "playedAt": "2026-11-30T18:27:40.589Z"
+    },
+    {
+      "id": "hist-1",
+      "gameId": "apex-velocity",
+      "gameTitle": "Apex Velocity 3D",
+      "executionMode": "webgl",
+      "players": [
+        {
+          "name": "Jogador 1",
+          "slot": 1,
+          "score": 14200
+        }
+      ],
+      "durationSec": 245,
+      "playedAt": "2026-11-29T17:37:21.121Z"
+    },
+    {
+      "id": "hist-2",
+      "gameId": "cyber-arena",
+      "gameTitle": "Cyber Arena Strikers",
+      "executionMode": "html5",
+      "players": [
+        {
+          "name": "Jogador 1",
+          "slot": 1,
+          "score": 7
+        },
+        {
+          "name": "Convidado Pro",
+          "slot": 2,
+          "score": 5
+        }
+      ],
+      "durationSec": 180,
+      "playedAt": "2026-11-30T05:37:21.121Z"
+    }
+  ],
+  "settings": {
+    "audioVolume": 70,
+    "sfxEnabled": true,
+    "graphicsQuality": "1080p",
+    "stickSensitivity": 1,
+    "vibrationEnabled": true,
+    "language": "pt-BR",
+    "accessibilityHighContrast": false,
+    "accessibilityLargeText": false,
+    "autoReconnect": true,
+    "publicBaseUrl": ""
+  },
+  "controllerLayouts": {},
+  "sessions": {}
+}

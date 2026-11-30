@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Cloud,
   Cpu,
@@ -35,6 +36,7 @@ import type {
   MatchHistoryEntry,
   PlatformCompatibilityReport,
   PlayerProfile,
+  QRGenerationState,
   TVNavCommand,
   TVSection,
 } from '../../types/playlink';
@@ -80,11 +82,18 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
   const [pairingCode, setPairingCode] = useState('');
   const [hostSecret, setHostSecret] = useState('');
   const [expiresAt, setExpiresAt] = useState(Date.now() + 7200000);
+  const [tvName, setTvName] = useState('Smart TV PLAYLINK');
+  const [sessionState, setSessionState] = useState<QRGenerationState>('creating-session');
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [publicOrigin, setPublicOrigin] = useState('');
+  const [isPrivateOrigin, setIsPrivateOrigin] = useState(false);
   const [players, setPlayers] = useState<ConnectedPlayer[]>([]);
 
-  // Profile creation state
+  // Profile & Public URL settings state
   const [newProfileName, setNewProfileName] = useState('');
   const [newProfileColor, setNewProfileColor] = useState('#00D4FF');
+  const [publicUrlDraft, setPublicUrlDraft] = useState(settings.publicBaseUrl || '');
+  const [publicUrlSaved, setPublicUrlSaved] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const inputsRef = useRef<Record<number, ControllerInputState>>({});
@@ -92,8 +101,20 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
   const { isFullscreen, toggleFullscreen } = useFullscreen();
 
   useEffect(() => {
+    setTvName(compatibility.platformName);
+  }, [compatibility.platformName]);
+
+  useEffect(() => {
+    if (settings.publicBaseUrl !== undefined) {
+      setPublicUrlDraft(settings.publicBaseUrl || '');
+    }
+  }, [settings.publicBaseUrl]);
+
+  useEffect(() => {
     soundEngine.setConfig(settings.sfxEnabled, settings.audioVolume);
   }, [settings.sfxEnabled, settings.audioVolume]);
+
+  const activePlayersCount = useMemo(() => players.filter((p) => p.connected).length, [players]);
 
   const filteredGames = useMemo(() => {
     const base = section === 'external' ? GAMES_CATALOG.filter((g) => g.isExternal) : GAMES_CATALOG;
@@ -110,75 +131,147 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
     }
   }, [filteredGames.length, focusedIndex]);
 
-  const connectTVSocket = useCallback((sid: string, secret: string) => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.close();
+  const refreshPublicConfig = useCallback(async () => {
+    try {
+      const res = await fetch('/api/public-config');
+      if (!res.ok) return;
+      const cfg = await res.json();
+      if (cfg.publicOrigin) setPublicOrigin(cfg.publicOrigin);
+      setIsPrivateOrigin(Boolean(cfg.isPrivateOrigin));
+    } catch {
+      // ignore
     }
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({
-          type: 'tv:register',
-          sessionId: sid,
-          hostSecret: secret,
-        }),
-      );
-    };
-
-    ws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(evt.data as string);
-        if (msg.type === 'session:state') {
-          setPlayers(Array.isArray(msg.players) ? msg.players : []);
-          if (msg.pairingCode) setPairingCode(msg.pairingCode);
-          if (msg.expiresAt) setExpiresAt(msg.expiresAt);
-          return;
-        }
-        if (msg.type === 'tv:player_input') {
-          inputsRef.current[msg.slot] = msg.input;
-          return;
-        }
-        if (msg.type === 'tv:launch_game') {
-          if (msg.gameId === null) {
-            setActiveGameId(null);
-          } else if (GAMES_CATALOG.some((g) => g.id === msg.gameId)) {
-            soundEngine.playLaunch();
-            setDetailGame(null);
-            setShowPairing(false);
-            setActiveGameId(msg.gameId);
-          }
-          return;
-        }
-        if (msg.type === 'tv:nav') {
-          handleTVNavCommand(msg.command as TVNavCommand);
-        }
-      } catch {
-        // ignore
-      }
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const connectTVSocket = useCallback(
+    (sid: string, secret: string, platformTitle: string) => {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.close();
+      }
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: 'tv:register',
+            sessionId: sid,
+            hostSecret: secret,
+            tvName: platformTitle,
+          }),
+        );
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data as string);
+          if (msg.type === 'session:state') {
+            setPlayers(Array.isArray(msg.players) ? msg.players : []);
+            if (msg.pairingCode) setPairingCode(msg.pairingCode);
+            if (msg.expiresAt) setExpiresAt(msg.expiresAt);
+            if (msg.tvName) setTvName(msg.tvName);
+            setSessionState('session-created');
+            setSessionError(null);
+            return;
+          }
+          if (msg.type === 'tv:player_input') {
+            inputsRef.current[msg.slot] = msg.input;
+            return;
+          }
+          if (msg.type === 'tv:launch_game') {
+            if (msg.gameId === null) {
+              setActiveGameId(null);
+            } else if (GAMES_CATALOG.some((g) => g.id === msg.gameId)) {
+              soundEngine.playLaunch();
+              setDetailGame(null);
+              setShowPairing(false);
+              setActiveGameId(msg.gameId);
+            }
+            return;
+          }
+          if (msg.type === 'tv:nav') {
+            handleTVNavCommand(msg.command as TVNavCommand);
+            return;
+          }
+          if (msg.type === 'error' && msg.code === 'INVALID_SESSION') {
+            try {
+              sessionStorage.removeItem('playlink_tv_session');
+            } catch {
+              // ignore
+            }
+            setSessionState('expired');
+            setSessionError(msg.message || 'Sessão inválida ou expirada.');
+          }
+        } catch {
+          // ignore
+        }
+      };
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
   const ensureSession = useCallback(async () => {
+    setSessionState('creating-session');
+    setSessionError(null);
+
+    let savedSession: { sessionId?: string; hostSecret?: string } = {};
+    try {
+      const raw = sessionStorage.getItem('playlink_tv_session');
+      if (raw) savedSession = JSON.parse(raw);
+    } catch {
+      // ignore
+    }
+
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const res = await fetch('/api/sessions', { method: 'POST' });
-        if (!res.ok) throw new Error('session error');
+        const res = await fetch('/api/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tvName: compatibility.platformName,
+            existingSessionId: savedSession.sessionId,
+            existingHostSecret: savedSession.hostSecret,
+          }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         setSessionId(data.sessionId);
         setPairingCode(data.pairingCode);
         setHostSecret(data.hostSecret);
         setExpiresAt(data.expiresAt);
-        connectTVSocket(data.sessionId, data.hostSecret);
+        setTvName(data.tvName || compatibility.platformName);
+        if (data.publicOrigin) setPublicOrigin(data.publicOrigin);
+        setIsPrivateOrigin(Boolean(data.isPrivateOrigin));
+        setSessionState('session-created');
+        setSessionError(null);
+
+        try {
+          sessionStorage.setItem(
+            'playlink_tv_session',
+            JSON.stringify({ sessionId: data.sessionId, hostSecret: data.hostSecret }),
+          );
+        } catch {
+          // ignore
+        }
+
+        connectTVSocket(data.sessionId, data.hostSecret, data.tvName || compatibility.platformName);
         return;
-      } catch {
-        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+      } catch (err) {
+        if (attempt === 2) {
+          setSessionState('error');
+          setSessionError(
+            err instanceof Error
+              ? `Falha ao criar sessão no servidor (${err.message}).`
+              : 'Falha ao conectar com o servidor PLAYLINK.',
+          );
+        } else {
+          await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        }
       }
     }
-  }, [connectTVSocket]);
+  }, [compatibility.platformName, connectTVSocket]);
 
   // Create TV Session and connect WebSocket
   useEffect(() => {
@@ -187,6 +280,17 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
       if (wsRef.current) wsRef.current.close();
     };
   }, [ensureSession]);
+
+  // Monitor session expiration on TV
+  useEffect(() => {
+    if (!pairingCode) return;
+    const timer = window.setInterval(() => {
+      if (expiresAt <= Date.now()) {
+        setSessionState('expired');
+      }
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [expiresAt, pairingCode]);
 
   // Push TV UI state changes to connected controllers
   useEffect(() => {
@@ -251,7 +355,7 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
     [activeGameId, detailGame, filteredGames.length, focusedGame, showPairing],
   );
 
-  // Keyboard / TV Remote Arrow navigation when browsing menus
+  // Keyboard / Smart TV Remote Arrow & Back navigation (Tizen 10009, webOS 461, Android TV)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (activeGameId) return;
@@ -270,10 +374,16 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
         handleTVNavCommand('down');
-      } else if (e.key === 'Enter') {
+      } else if (e.key === 'Enter' || e.key === 'Select') {
         e.preventDefault();
         handleTVNavCommand('confirm');
-      } else if (e.key === 'Escape') {
+      } else if (
+        e.key === 'Escape' ||
+        e.key === 'Backspace' ||
+        e.key === 'BrowserBack' ||
+        e.keyCode === 10009 ||
+        e.keyCode === 461
+      ) {
         e.preventDefault();
         handleTVNavCommand('back');
       } else if (e.key === '[') {
@@ -297,17 +407,37 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
   );
 
   const handleRenewCode = async () => {
-    if (!sessionId || !hostSecret) return;
-    const res = await fetch('/api/sessions/renew', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, hostSecret }),
-    });
-    if (res.ok) {
-      const d = await res.json();
-      setPairingCode(d.pairingCode);
-      setExpiresAt(d.expiresAt);
+    if (!sessionId || !hostSecret) {
+      await ensureSession();
+      return;
     }
+    setSessionState('creating-session');
+    try {
+      const res = await fetch('/api/sessions/renew', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId, hostSecret }),
+      });
+      if (res.ok) {
+        const d = await res.json();
+        setPairingCode(d.pairingCode);
+        setExpiresAt(d.expiresAt);
+        if (d.publicOrigin) setPublicOrigin(d.publicOrigin);
+        setIsPrivateOrigin(Boolean(d.isPrivateOrigin));
+        setSessionState('session-created');
+        setSessionError(null);
+      } else {
+        await ensureSession();
+      }
+    } catch {
+      setSessionState('error');
+      setSessionError('Falha ao renovar código da sessão.');
+    }
+  };
+
+  const handleSavePublicBaseUrl = async (url: string) => {
+    await onUpdateSettings({ publicBaseUrl: url.trim() });
+    await refreshPublicConfig();
   };
 
   const handleKickPlayer = (playerId: string) => {
@@ -382,6 +512,8 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
             players={players}
             inputsRef={inputsRef}
             compatibility={compatibility}
+            publicOrigin={publicOrigin}
+            isPrivateOrigin={isPrivateOrigin}
             isFullscreen={isFullscreen}
             onToggleFullscreen={() => toggleFullscreen()}
             onSwitchToHostMode={onSwitchToHostMode}
@@ -461,7 +593,7 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
               className="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
             >
               <QrCode className="w-4 h-4" />
-              Conectar Controle ({players.length}/4)
+              Conectar Controle ({activePlayersCount}/4)
             </button>
           </div>
         </div>
@@ -522,7 +654,7 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
                   className="px-5 py-3 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-white/10 text-slate-200 font-medium text-sm flex items-center gap-2 transition-colors whitespace-nowrap"
                 >
                   <Smartphone className="w-4 h-4 text-sky-400" />
-                  {players.length > 0 ? `${players.length} Controle(s) Ativo(s)` : `Código ${pairingCode || '------'}`}
+                  {activePlayersCount > 0 ? `${activePlayersCount} Controle(s) Ativo(s)` : `Código ${pairingCode || '------'}`}
                 </button>
                 <button
                   onClick={() => toggleFullscreen()}
@@ -542,13 +674,19 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
                   <div
                     key={slot}
                     className={`px-3.5 py-2 rounded-xl border text-xs ${
-                      p ? 'bg-black/65 border-white/20 text-white' : 'bg-black/35 border-white/5 text-slate-500'
+                      p
+                        ? p.connected
+                          ? 'bg-black/65 border-white/20 text-white'
+                          : 'bg-black/50 border-amber-400/30 text-amber-200'
+                        : 'bg-black/35 border-white/5 text-slate-500'
                     }`}
                   >
                     <div className="font-mono-tabular font-bold" style={{ color: p ? p.color : undefined }}>
                       P{slot}
                     </div>
-                    <div className="truncate max-w-[82px]">{p ? p.name : 'Livre'}</div>
+                    <div className="truncate max-w-[82px]">
+                      {p ? (p.connected ? p.name : `${p.name} (Offline)`) : 'Livre'}
+                    </div>
                   </div>
                 );
               })}
@@ -1010,9 +1148,54 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
                       {compatibility.webrtc ? 'Compatível' : 'Limitado'}
                     </span>
                   </div>
-                  <div className="flex justify-between py-1.5">
+                  <div className="flex justify-between py-1.5 border-b border-white/5">
                     <span className="text-slate-400">Compatibilidade TV Priorizada</span>
                     <span className="text-slate-200">Tizen · webOS · Android TV · Fire TV</span>
+                  </div>
+                  <div className="flex justify-between py-1.5">
+                    <span className="text-slate-400">WebRTC / Streaming</span>
+                    <span className={compatibility.fallbackModeRecommended ? 'text-amber-400' : 'text-emerald-400'}>
+                      {compatibility.fallbackModeRecommended ? 'Modo Fallback Recomendado' : 'Streaming Completo'}
+                    </span>
+                  </div>
+                </div>
+
+                {compatibility.platformCaveats.length > 0 && (
+                  <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 p-3 space-y-1.5 text-[11px] text-amber-200">
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      Observações de Plataforma ({compatibility.platformName})
+                    </div>
+                    <ul className="list-disc pl-4 space-y-1 text-amber-100/85">
+                      {compatibility.platformCaveats.map((note, idx) => (
+                        <li key={idx}>{note}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-white/10 space-y-2">
+                  <label className="block text-[11px] text-slate-400">
+                    Domínio Público do QR Code (persistido no servidor)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="url"
+                      value={publicUrlDraft}
+                      onChange={(e) => setPublicUrlDraft(e.target.value)}
+                      placeholder={publicOrigin || 'https://playlink.seudominio.com'}
+                      className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-white/10 text-xs font-mono-tabular text-slate-200"
+                    />
+                    <button
+                      onClick={async () => {
+                        await handleSavePublicBaseUrl(publicUrlDraft);
+                        setPublicUrlSaved(true);
+                        setTimeout(() => setPublicUrlSaved(false), 1800);
+                      }}
+                      className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white shrink-0"
+                    >
+                      {publicUrlSaved ? 'Salvo' : 'Salvar URL'}
+                    </button>
                   </div>
                 </div>
               </div>
@@ -1033,7 +1216,7 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
                 {players.length === 0 ? (
                   <div className="text-xs text-slate-400">
                     Nenhum smartphone conectado no momento. Use o código{' '}
-                    <span className="font-mono-tabular text-sky-400 font-bold">{pairingCode}</span> ou escaneie o QR Code.
+                    <span className="font-mono-tabular text-sky-400 font-bold">{pairingCode || '------'}</span> ou escaneie o QR Code.
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -1042,16 +1225,19 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
                         key={p.playerId}
                         className="flex items-center justify-between bg-slate-950 border border-white/10 rounded-xl px-3.5 py-2.5 text-xs"
                       >
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
                           <span className="font-bold font-mono-tabular" style={{ color: p.color }}>
                             P{p.slot}
                           </span>
-                          <span className="text-white font-medium">{p.name}</span>
-                          <span className="text-slate-500">{p.deviceLabel}</span>
+                          <span className="text-white font-medium truncate">{p.name}</span>
+                          <span className="text-slate-500 truncate">{p.deviceLabel}</span>
+                          <span className={p.connected ? 'text-emerald-400' : 'text-amber-400'}>
+                            {p.connected ? 'Ativo' : 'Desconectado'}
+                          </span>
                         </div>
                         <button
                           onClick={() => handleKickPlayer(p.playerId)}
-                          className="text-rose-400 hover:text-rose-300 font-medium"
+                          className="text-rose-400 hover:text-rose-300 font-medium shrink-0 ml-2"
                         >
                           Remover
                         </button>
@@ -1145,10 +1331,16 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
         open={showPairing}
         pairingCode={pairingCode}
         expiresAt={expiresAt}
+        tvName={tvName}
+        sessionState={sessionState}
+        sessionError={sessionError}
+        publicOrigin={publicOrigin}
+        isPrivateOrigin={isPrivateOrigin}
         players={players}
         onClose={() => setShowPairing(false)}
         onRenewCode={handleRenewCode}
         onEnsureSession={ensureSession}
+        onSavePublicBaseUrl={handleSavePublicBaseUrl}
         onKickPlayer={handleKickPlayer}
         onOpenLocalController={() => onSwitchToControllerMode(pairingCode)}
       />

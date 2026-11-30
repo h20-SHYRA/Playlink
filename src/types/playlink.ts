@@ -147,15 +147,50 @@ export interface ConsoleSettings {
   accessibilityHighContrast: boolean;
   accessibilityLargeText: boolean;
   autoReconnect: boolean;
+  publicBaseUrl?: string;
 }
+
+export type QRGenerationState =
+  | 'creating-session'
+  | 'session-created'
+  | 'generating-qr'
+  | 'qr-ready'
+  | 'error'
+  | 'expired';
 
 export interface TVSessionState {
   sessionId: string;
   pairingCode: string;
   expiresAt: number;
+  tvName?: string;
+  tvOnline?: boolean;
   activeSection: TVSection;
   activeGameId: string | null;
   players: ConnectedPlayer[];
+}
+
+export interface PersistedControllerRecord {
+  playerId: string;
+  playerToken: string;
+  slot: 1 | 2 | 3 | 4;
+  name: string;
+  color: string;
+  deviceLabel: string;
+  latencyMs: number;
+  joinedAt: number;
+  profileId?: string;
+}
+
+export interface PersistedSessionRecord {
+  sessionId: string;
+  pairingCode: string;
+  hostSecret: string;
+  tvName: string;
+  createdAt: number;
+  expiresAt: number;
+  activeSection: TVSection;
+  activeGameId: string | null;
+  controllers: PersistedControllerRecord[];
 }
 
 export type TVNavCommand =
@@ -170,7 +205,17 @@ export type TVNavCommand =
   | 'home'
   | 'start';
 
+export type TVPlatformId =
+  | 'tizen'
+  | 'webos'
+  | 'android-tv'
+  | 'google-tv'
+  | 'fire-tv'
+  | 'mobile'
+  | 'desktop';
+
 export interface PlatformCompatibilityReport {
+  tvPlatform: TVPlatformId;
   platformName: string;
   browserEngine: string;
   isSmartTV: boolean;
@@ -180,5 +225,26 @@ export interface PlatformCompatibilityReport {
   webrtc: boolean;
   vibration: boolean;
   gamepadApi: boolean;
+  supportsDisplayCapture: boolean;
   recommendedQuality: '4K' | '1080p' | '720p';
+  platformCaveats: string[];
+  fallbackModeRecommended: boolean;
 }
+
+export interface WebRTCStreamStats {
+  fps: number | null;
+  width: number | null;
+  height: number | null;
+  bitrateKbps: number | null;
+  rttMs: number | null;
+  packetLossPct: number | null;
+}
+
+export type BridgeRuntimeStatus =
+  | 'waiting-executor'
+  | 'executor-connected'
+  | 'game-running'
+  | 'streaming-active'
+  | 'controller-connected'
+  | 'compatibility-error';
+

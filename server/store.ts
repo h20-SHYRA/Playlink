@@ -4,6 +4,7 @@ import type {
   ConsoleSettings,
   ControllerCustomization,
   MatchHistoryEntry,
+  PersistedSessionRecord,
   PlayerProfile,
 } from '../src/types/playlink.ts';
 
@@ -12,6 +13,7 @@ export interface PlaylinkDatabase {
   history: MatchHistoryEntry[];
   settings: ConsoleSettings;
   controllerLayouts: Record<string, ControllerCustomization>;
+  sessions: Record<string, PersistedSessionRecord>;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -80,12 +82,15 @@ const DEFAULT_DB: PlaylinkDatabase = {
     accessibilityHighContrast: false,
     accessibilityLargeText: false,
     autoReconnect: true,
+    publicBaseUrl: '',
   },
   controllerLayouts: {},
+  sessions: {},
 };
 
 class PlaylinkStore {
   private data: PlaylinkDatabase;
+  private sessionFlushTimer: NodeJS.Timeout | null = null;
 
   constructor() {
     this.data = this.load();
@@ -99,11 +104,20 @@ class PlaylinkStore {
       if (fs.existsSync(DB_PATH)) {
         const raw = fs.readFileSync(DB_PATH, 'utf-8');
         const parsed = JSON.parse(raw) as Partial<PlaylinkDatabase>;
+        const now = Date.now();
+        const rawSessions = parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {};
+        const validSessions: Record<string, PersistedSessionRecord> = {};
+        for (const [id, rec] of Object.entries(rawSessions)) {
+          if (rec && typeof rec.expiresAt === 'number' && rec.expiresAt > now) {
+            validSessions[id] = rec;
+          }
+        }
         return {
           profiles: Array.isArray(parsed.profiles) ? parsed.profiles : DEFAULT_DB.profiles,
           history: Array.isArray(parsed.history) ? parsed.history : DEFAULT_DB.history,
           settings: { ...DEFAULT_DB.settings, ...(parsed.settings || {}) },
           controllerLayouts: parsed.controllerLayouts || {},
+          sessions: validSessions,
         };
       }
     } catch {
@@ -192,9 +206,27 @@ class PlaylinkStore {
   }
 
   updateSettings(partial: Partial<ConsoleSettings>): ConsoleSettings {
+    let cleanPublicUrl = this.data.settings.publicBaseUrl || '';
+    if (typeof partial.publicBaseUrl === 'string') {
+      const trimmed = partial.publicBaseUrl.trim();
+      if (!trimmed) {
+        cleanPublicUrl = '';
+      } else {
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            cleanPublicUrl = parsed.origin;
+          }
+        } catch {
+          // ignore invalid URL
+        }
+      }
+    }
+
     this.data.settings = {
       ...this.data.settings,
       ...partial,
+      publicBaseUrl: cleanPublicUrl,
       audioVolume: Math.max(0, Math.min(100, Number(partial.audioVolume ?? this.data.settings.audioVolume))),
       stickSensitivity: Math.max(0.5, Math.min(2, Number(partial.stickSensitivity ?? this.data.settings.stickSensitivity))),
     };
@@ -212,6 +244,36 @@ class PlaylinkStore {
     };
     this.saveData(this.data);
     return this.data.controllerLayouts;
+  }
+
+  getActiveSessions(): PersistedSessionRecord[] {
+    const now = Date.now();
+    return Object.values(this.data.sessions).filter((s) => s.expiresAt > now);
+  }
+
+  upsertSession(record: PersistedSessionRecord, immediate = false): void {
+    this.data.sessions[record.sessionId] = record;
+    if (immediate) {
+      if (this.sessionFlushTimer) {
+        clearTimeout(this.sessionFlushTimer);
+        this.sessionFlushTimer = null;
+      }
+      this.saveData(this.data);
+      return;
+    }
+    if (!this.sessionFlushTimer) {
+      this.sessionFlushTimer = setTimeout(() => {
+        this.sessionFlushTimer = null;
+        this.saveData(this.data);
+      }, 400);
+    }
+  }
+
+  deleteSession(sessionId: string): void {
+    if (this.data.sessions[sessionId]) {
+      delete this.data.sessions[sessionId];
+      this.saveData(this.data);
+    }
   }
 }
 

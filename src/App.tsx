@@ -20,27 +20,62 @@ const DEFAULT_SETTINGS: ConsoleSettings = {
   accessibilityHighContrast: false,
   accessibilityLargeText: false,
   autoReconnect: true,
+  publicBaseUrl: '',
 };
 
-export default function App() {
-  const initialParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  const urlMode = initialParams?.get('mode');
-  const urlSession = initialParams?.get('session') || '';
+function readInitialRoute(): { mode: AppViewMode; session: string } {
+  if (typeof window === 'undefined') {
+    return { mode: 'tv', session: '' };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const rawMode = (params.get('mode') || '').trim().toLowerCase();
+  const pathLower = window.location.pathname.toLowerCase();
+  const rawSession = (params.get('session') || params.get('code') || '').replace(/\D/g, '').slice(0, 6);
 
-  const [viewMode, setViewMode] = useState<AppViewMode>(
-    urlMode === 'controller' ? 'controller' : urlMode === 'host' ? 'host' : 'tv',
-  );
-  const [controllerSessionCode, setControllerSessionCode] = useState<string>(urlSession);
+  if (rawMode === 'controller' || pathLower.startsWith('/controller')) {
+    return { mode: 'controller', session: rawSession };
+  }
+  if (rawMode === 'host' || pathLower.startsWith('/host')) {
+    return { mode: 'host', session: rawSession };
+  }
+  return { mode: 'tv', session: rawSession };
+}
+
+export default function App() {
+  const initialRoute = readInitialRoute();
+
+  const [viewMode, setViewMode] = useState<AppViewMode>(initialRoute.mode);
+  const [controllerSessionCode, setControllerSessionCode] = useState<string>(initialRoute.session);
 
   const [profiles, setProfiles] = useState<PlayerProfile[]>([]);
   const [history, setHistory] = useState<MatchHistoryEntry[]>([]);
   const [settings, setSettings] = useState<ConsoleSettings>(DEFAULT_SETTINGS);
   const [controllerLayouts, setControllerLayouts] = useState<Record<string, ControllerCustomization>>({});
-  const [showSplash, setShowSplash] = useState(urlMode !== 'controller' && urlMode !== 'host');
+  const [showSplash, setShowSplash] = useState(initialRoute.mode === 'tv');
+
+  // Preserve URL query params when entering/refreshing controller or host mode
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (viewMode === 'controller') {
+      const target = controllerSessionCode
+        ? `/?mode=controller&session=${controllerSessionCode}`
+        : '/?mode=controller';
+      if (`${window.location.pathname}${window.location.search}` !== target) {
+        window.history.replaceState({}, '', target);
+      }
+    } else if (viewMode === 'host') {
+      const target = controllerSessionCode
+        ? `/?mode=host&session=${controllerSessionCode}`
+        : '/?mode=host';
+      if (`${window.location.pathname}${window.location.search}` !== target) {
+        window.history.replaceState({}, '', target);
+      }
+    }
+  }, [viewMode, controllerSessionCode]);
 
   useEffect(() => {
     if (!showSplash) return;
-    const t = window.setTimeout(() => setShowSplash(false), 950);
+    const t = window.setTimeout(() => setShowSplash(false), 900);
     return () => clearTimeout(t);
   }, [showSplash]);
 
@@ -138,6 +173,7 @@ export default function App() {
         initialCode={controllerSessionCode}
         savedLayouts={controllerLayouts}
         onSaveLayout={handleSaveControllerLayout}
+        onSessionCodeChange={(code) => setControllerSessionCode(code)}
         onSwitchToTV={() => {
           window.history.replaceState({}, '', '/');
           setViewMode('tv');

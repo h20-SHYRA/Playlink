@@ -5,6 +5,7 @@ interface QRCodeSVGProps {
   value: string;
   size?: number;
   className?: string;
+  onStatusChange?: (status: 'generating' | 'ready' | 'error') => void;
 }
 
 interface QRMatrix {
@@ -12,11 +13,29 @@ interface QRMatrix {
   data: number[];
 }
 
-export const QRCodeSVG: React.FC<QRCodeSVGProps> = ({ value, size = 208, className = '' }) => {
+export function isValidPlaylinkQRUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const mode = parsed.searchParams.get('mode');
+    const session = parsed.searchParams.get('session') || '';
+    if (mode !== 'controller' && mode !== 'host') return false;
+    if (!/^\d{6}$/.test(session)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export const QRCodeSVG: React.FC<QRCodeSVGProps> = ({ value, size = 208, className = '', onStatusChange }) => {
   const [fallbackSvgSrc, setFallbackSvgSrc] = useState<string>('');
+  const [fallbackFailed, setFallbackFailed] = useState(false);
+
+  const isUrlValid = useMemo(() => isValidPlaylinkQRUrl(value), [value]);
 
   const matrix: QRMatrix | null = useMemo(() => {
-    if (!value) return null;
+    if (!value || !isUrlValid) return null;
     try {
       const qrLib = QRCode as unknown as {
         create?: (text: string, opts?: { errorCorrectionLevel?: string }) => { modules: { size: number; data: ArrayLike<number> } };
@@ -37,34 +56,57 @@ export const QRCodeSVG: React.FC<QRCodeSVGProps> = ({ value, size = 208, classNa
     } catch {
       return null;
     }
-  }, [value]);
+  }, [value, isUrlValid]);
 
   useEffect(() => {
-    if (matrix || !value) {
+    if (!value || !isUrlValid) {
       setFallbackSvgSrc('');
+      setFallbackFailed(false);
+      onStatusChange?.(value ? 'error' : 'generating');
       return;
     }
+
+    if (matrix) {
+      setFallbackSvgSrc('');
+      setFallbackFailed(false);
+      onStatusChange?.('ready');
+      return;
+    }
+
+    onStatusChange?.('generating');
     try {
       const u = new URL(value);
       const code = u.searchParams.get('session') || '';
       const mode = u.searchParams.get('mode') === 'host' ? 'host' : 'controller';
-      if (code.length === 6) {
-        setFallbackSvgSrc(
-          `/api/qr?code=${encodeURIComponent(code)}&mode=${mode}&origin=${encodeURIComponent(u.origin)}`,
-        );
-      }
+      setFallbackFailed(false);
+      setFallbackSvgSrc(
+        `/api/qr?code=${encodeURIComponent(code)}&mode=${mode}&origin=${encodeURIComponent(u.origin)}`,
+      );
     } catch {
       setFallbackSvgSrc('');
+      setFallbackFailed(true);
+      onStatusChange?.('error');
     }
-  }, [matrix, value]);
+  }, [matrix, value, isUrlValid, onStatusChange]);
 
   if (!value) {
     return (
       <div
         style={{ width: size, height: size }}
-        className={`rounded-xl bg-white flex items-center justify-center text-xs text-slate-600 ${className}`}
+        className={`rounded-xl bg-slate-900 border border-white/10 flex items-center justify-center text-xs text-slate-400 text-center p-4 ${className}`}
       >
-        Gerando código...
+        Aguardando confirmação da sessão...
+      </div>
+    );
+  }
+
+  if (!isUrlValid) {
+    return (
+      <div
+        style={{ width: size, height: size }}
+        className={`rounded-xl bg-rose-950/40 border border-rose-500/30 flex items-center justify-center text-xs text-rose-200 text-center p-4 ${className}`}
+      >
+        URL pública inválida para gerar QR Code.
       </div>
     );
   }
@@ -105,10 +147,19 @@ export const QRCodeSVG: React.FC<QRCodeSVGProps> = ({ value, size = 208, classNa
       style={{ width: size, height: size }}
       className={`rounded-xl bg-white p-2 flex items-center justify-center ${className}`}
     >
-      {fallbackSvgSrc ? (
-        <img src={fallbackSvgSrc} alt="QR Code PLAYLINK" className="w-full h-full object-contain" />
+      {fallbackSvgSrc && !fallbackFailed ? (
+        <img
+          src={fallbackSvgSrc}
+          alt="QR Code PLAYLINK"
+          className="w-full h-full object-contain"
+          onLoad={() => onStatusChange?.('ready')}
+          onError={() => {
+            setFallbackFailed(true);
+            onStatusChange?.('error');
+          }}
+        />
       ) : (
-        <div className="text-xs text-slate-600">QR indisponível</div>
+        <div className="text-xs text-rose-700 text-center px-3">Falha ao gerar QR Code</div>
       )}
     </div>
   );

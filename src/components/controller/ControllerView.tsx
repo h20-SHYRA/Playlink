@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -9,9 +11,12 @@ import {
   Gamepad2,
   Grid,
   Home,
+  Loader2,
   Maximize2,
   Minimize2,
+  RefreshCw,
   Sliders,
+  Tv,
   Vibrate,
   Wifi,
   WifiOff,
@@ -34,6 +39,7 @@ interface ControllerViewProps {
   initialCode?: string;
   savedLayouts: Record<string, ControllerCustomization>;
   onSaveLayout: (gameId: string, layout: ControllerCustomization) => void;
+  onSessionCodeChange?: (code: string) => void;
   onSwitchToTV?: () => void;
   embedded?: boolean;
 }
@@ -70,16 +76,47 @@ const EMPTY_INPUT: ControllerInputState = {
   timestamp: 0,
 };
 
+function readStoredToken(code: string): string {
+  try {
+    return window.sessionStorage.getItem(`playlink_ctrl_token_${code}`) || '';
+  } catch {
+    return '';
+  }
+}
+
+function saveStoredToken(code: string, token: string) {
+  try {
+    if (token) {
+      window.sessionStorage.setItem(`playlink_ctrl_token_${code}`, token);
+    } else {
+      window.sessionStorage.removeItem(`playlink_ctrl_token_${code}`);
+    }
+  } catch {
+    // ignore storage blocks
+  }
+}
+
 export const ControllerView: React.FC<ControllerViewProps> = ({
   initialCode = '',
   savedLayouts,
   onSaveLayout,
+  onSessionCodeChange,
   onSwitchToTV,
   embedded = false,
 }) => {
   const [pairingCode, setPairingCode] = useState(initialCode.replace(/\D/g, '').slice(0, 6));
-  const [playerName, setPlayerName] = useState('Jogador');
-  const [status, setStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const [playerName, setPlayerName] = useState(() => {
+    try {
+      return window.sessionStorage.getItem('playlink_player_name') || 'Jogador';
+    } catch {
+      return 'Jogador';
+    }
+  });
+  const [status, setStatus] = useState<'disconnected' | 'connecting' | 'confirming' | 'connected'>('disconnected');
+  const [connectMessage, setConnectMessage] = useState('Pronto para conectar');
+  const [connectProgress, setConnectProgress] = useState(0);
+  const [tvName, setTvName] = useState('Smart TV PLAYLINK');
+  const [tvOnline, setTvOnline] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [playerInfo, setPlayerInfo] = useState<{ slot: number; color: string; name: string } | null>(null);
   const [latencyMs, setLatencyMs] = useState<number>(12);
@@ -96,6 +133,9 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
   const inputStateRef = useRef<ControllerInputState>(structuredClone(EMPTY_INPUT));
   const [pressedUI, setPressedUI] = useState<Record<string, boolean>>({});
   const reconnectTimerRef = useRef<number | null>(null);
+  const confirmTimerRef = useRef<number | null>(null);
+  const seqRef = useRef<number>(0);
+  const pendingQueueRef = useRef<string[]>([]);
 
   const activeGame: GameDefinition | null = useMemo(
     () => GAMES_CATALOG.find((g) => g.id === activeGameId) || null,
@@ -139,45 +179,121 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
     [custom.hapticsEnabled],
   );
 
-  const sendInputFrame = useCallback(() => {
+  const enqueueOrSend = useCallback((serializedPayload: string) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(serializedPayload);
+      return;
+    }
+    if (pendingQueueRef.current.length >= 32) {
+      pendingQueueRef.current.shift();
+    }
+    pendingQueueRef.current.push(serializedPayload);
+  }, []);
+
+  const flushPendingQueue = useCallback(() => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    while (pendingQueueRef.current.length > 0) {
+      const item = pendingQueueRef.current.shift();
+      if (item) ws.send(item);
+    }
+  }, []);
+
+  const sendInputFrame = useCallback(() => {
     inputStateRef.current.timestamp = Date.now();
-    ws.send(
+    seqRef.current += 1;
+    enqueueOrSend(
       JSON.stringify({
         type: 'controller:input',
+        seq: seqRef.current,
         input: inputStateRef.current,
       }),
     );
-  }, []);
+  }, [enqueueOrSend]);
 
-  const sendNavCommand = useCallback((command: TVNavCommand) => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: 'controller:nav', command }));
-  }, []);
+  const sendNavCommand = useCallback(
+    (command: TVNavCommand) => {
+      enqueueOrSend(JSON.stringify({ type: 'controller:nav', command }));
+    },
+    [enqueueOrSend],
+  );
 
   const connectToSession = useCallback(
-    (codeToJoin: string) => {
+    async (codeToJoin: string) => {
       const cleanCode = codeToJoin.replace(/\D/g, '').slice(0, 6);
       if (cleanCode.length !== 6) {
-        setErrorMsg('Digite o código numérico de 6 dígitos exibido na TV.');
+        setErrorMsg('Digite o código numérico de 6 dígitos exibido na televisão.');
+        setStatus('disconnected');
         return;
+      }
+
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (confirmTimerRef.current) {
+        clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = null;
       }
 
       manualLeaveRef.current = false;
       setErrorMsg(null);
       setStatus('connecting');
+      setConnectProgress(18);
+      setConnectMessage('Validando sessão no servidor...');
+      onSessionCodeChange?.(cleanCode);
+
+      try {
+        window.sessionStorage.setItem('playlink_player_name', playerName.trim() || 'Jogador');
+      } catch {
+        // ignore
+      }
+
+      // Step 2 & 3: Validate session & verify TV status before WebSocket handshake
+      try {
+        const res = await fetch(`/api/sessions/validate/${cleanCode}`, { cache: 'no-store' });
+        const vData = await res.json().catch(() => ({}));
+        if (!res.ok || !vData.valid) {
+          setStatus('disconnected');
+          setConnectProgress(0);
+          if (res.status === 410 || vData.expired) {
+            setErrorMsg('Sessão expirada. Gere um novo QR Code na tela da Smart TV.');
+          } else {
+            setErrorMsg('Sessão não encontrada. Confira o código exibido na Smart TV ou escaneie o QR Code novamente.');
+          }
+          return;
+        }
+        if (vData.tvName) setTvName(vData.tvName);
+        setTvOnline(Boolean(vData.tvOnline));
+        if (!vData.tvOnline) {
+          setConnectProgress(38);
+          setConnectMessage('Sessão localizada · Aguardando confirmação da Smart TV...');
+        } else {
+          setConnectProgress(48);
+          setConnectMessage(`Smart TV detectada (${vData.tvName || 'PLAYLINK'}) · Conectando à televisão...`);
+        }
+      } catch {
+        setStatus('disconnected');
+        setConnectProgress(0);
+        setErrorMsg('Não foi possível contatar o servidor PLAYLINK. Verifique sua conexão de rede.');
+        return;
+      }
 
       if (wsRef.current) {
         wsRef.current.close();
       }
 
+      // Step 4: Establish WSS (HTTPS) / WS (HTTP) real-time socket
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
       wsRef.current = ws;
 
+      const recoveredToken = playerTokenRef.current || readStoredToken(cleanCode);
+
       ws.onopen = () => {
+        setConnectProgress(74);
+        setConnectMessage('Registrando controle na sessão da TV...');
         const ua = navigator.userAgent;
         const deviceLabel = /iphone/i.test(ua)
           ? 'iPhone'
@@ -193,7 +309,7 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
             pairingCode: cleanCode,
             name: playerName.trim() || 'Jogador',
             deviceLabel,
-            playerToken: playerTokenRef.current || undefined,
+            playerToken: recoveredToken || undefined,
           }),
         );
       };
@@ -202,21 +318,46 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
         try {
           const msg = JSON.parse(evt.data as string);
           if (msg.type === 'error') {
+            manualLeaveRef.current = msg.code === 'SESSION_EXPIRED' || msg.code === 'SESSION_NOT_FOUND';
             setErrorMsg(msg.message || 'Falha ao conectar na sessão.');
             setStatus('disconnected');
+            setConnectProgress(0);
+            if (msg.code === 'SESSION_EXPIRED' || msg.code === 'SESSION_NOT_FOUND') {
+              saveStoredToken(cleanCode, '');
+              playerTokenRef.current = '';
+            }
             return;
           }
           if (msg.type === 'controller:joined') {
             playerTokenRef.current = msg.playerToken;
+            saveStoredToken(cleanCode, msg.playerToken);
             setPlayerInfo({ slot: msg.slot, color: msg.color, name: msg.name });
-            setStatus('connected');
+            if (msg.tvName) setTvName(msg.tvName);
+            setTvOnline(msg.tvOnline !== false);
+            if (msg.activeSection) setTvSection(msg.activeSection);
+            setActiveGameId(msg.activeGameId ?? null);
             setErrorMsg(null);
+            setConnectProgress(100);
+            setConnectMessage(`Controle conectado · Jogador ${msg.slot}`);
             triggerVibrate([20, 30, 20]);
+            flushPendingQueue();
+
+            // Briefly show confirmed feedback on standalone mobile before revealing gamepad
+            if (embedded) {
+              setStatus('connected');
+            } else {
+              setStatus('confirming');
+              confirmTimerRef.current = window.setTimeout(() => {
+                setStatus('connected');
+              }, 750);
+            }
             return;
           }
           if (msg.type === 'session:state') {
             setActiveGameId(msg.activeGameId || null);
             if (msg.activeSection) setTvSection(msg.activeSection);
+            if (typeof msg.tvOnline === 'boolean') setTvOnline(msg.tvOnline);
+            if (msg.tvName) setTvName(msg.tvName);
             return;
           }
           if (msg.type === 'controller:haptic') {
@@ -226,10 +367,13 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
           if (msg.type === 'controller:pong' && typeof msg.clientSentAt === 'number') {
             const rtt = Math.max(1, Math.round((Date.now() - msg.clientSentAt) / 2));
             setLatencyMs(rtt);
+            if (typeof msg.tvOnline === 'boolean') setTvOnline(msg.tvOnline);
             return;
           }
           if (msg.type === 'controller:kicked') {
             manualLeaveRef.current = true;
+            saveStoredToken(cleanCode, '');
+            playerTokenRef.current = '';
             setStatus('disconnected');
             setPlayerInfo(null);
             setErrorMsg(msg.reason || 'Controle desconectado.');
@@ -239,21 +383,27 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
         }
       };
 
+      ws.onerror = () => {
+        setConnectMessage('Oscilação na conexão WebSocket...');
+      };
+
       ws.onclose = () => {
         if (!manualLeaveRef.current && cleanCode.length === 6) {
-          setStatus('disconnected');
+          setStatus('connecting');
+          setConnectProgress(35);
+          setConnectMessage('Conexão interrompida · Reconectando automaticamente...');
           reconnectTimerRef.current = window.setTimeout(() => {
             connectToSession(cleanCode);
-          }, 2000);
+          }, 1800);
         } else {
           setStatus('disconnected');
         }
       };
     },
-    [playerName, triggerVibrate],
+    [embedded, flushPendingQueue, onSessionCodeChange, playerName, triggerVibrate],
   );
 
-  // Auto-join if URL or parent Host updates initialCode to 6 digits
+  // Auto-join immediately when URL or parent Host provides a 6-digit session code
   useEffect(() => {
     const clean = initialCode.replace(/\D/g, '').slice(0, 6);
     if (clean.length === 6) {
@@ -268,6 +418,7 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
   useEffect(() => {
     return () => {
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
       if (wsRef.current) {
         manualLeaveRef.current = true;
         wsRef.current.close();
@@ -306,10 +457,12 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
   const handleDisconnect = () => {
     manualLeaveRef.current = true;
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'controller:leave' }));
       wsRef.current.close();
     }
+    saveStoredToken(pairingCode, '');
     playerTokenRef.current = '';
     setStatus('disconnected');
     setPlayerInfo(null);
@@ -365,19 +518,20 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
 
   const accent = playerInfo?.color || '#00D4FF';
 
-  // PAIRING VIEW
+  // CONNECTING / CONFIRMING / MANUAL PAIRING SCREEN (Section 7)
   if (status !== 'connected') {
+    const isBusy = status === 'connecting' || status === 'confirming';
     return (
       <div
         className={`${
           embedded ? 'w-full py-6 px-4 rounded-2xl border border-white/10 bg-[#070A10]' : 'min-h-screen bg-[#070A10] p-6'
         } text-slate-100 flex flex-col items-center justify-center`}
       >
-        <div className="w-full max-w-md bg-[#0D1322] border border-white/10 rounded-2xl p-7 shadow-2xl">
-          <div className="flex items-center justify-between mb-6">
+        <div className="w-full max-w-md bg-[#0D1322] border border-white/10 rounded-2xl p-7 shadow-2xl space-y-5">
+          <div className="flex items-center justify-between">
             <div>
-              <div className="text-xl font-bold tracking-tight text-white">PLAYLINK</div>
-              <div className="text-xs text-slate-400">Controle Sem Fio no Navegador</div>
+              <div className="text-2xl font-extrabold tracking-tight text-white">PLAYLINK</div>
+              <div className="text-xs text-slate-400">Controle Sem Fio · Conexão Direta com a TV</div>
             </div>
             {onSwitchToTV && (
               <button
@@ -389,50 +543,98 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
             )}
           </div>
 
-          <div className="space-y-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">Seu Nome / Apelido</label>
-              <input
-                type="text"
-                value={playerName}
-                maxLength={20}
-                onChange={(e) => setPlayerName(e.target.value)}
-                placeholder="Ex: Jogador 1"
-                className="w-full px-4 py-3 rounded-xl bg-slate-950 border border-white/10 text-white text-sm focus:outline-none focus:border-sky-400"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">Código da Sessão na TV (6 dígitos)</label>
-              <input
-                type="text"
-                inputMode="numeric"
-                value={pairingCode}
-                maxLength={6}
-                onChange={(e) => setPairingCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="000000"
-                className="w-full px-4 py-3.5 rounded-xl bg-slate-950 border border-white/10 text-center text-2xl font-bold font-mono-tabular tracking-[0.35em] text-sky-400 focus:outline-none focus:border-sky-400"
-              />
-            </div>
-
-            {errorMsg && (
-              <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-4 py-3 text-xs text-rose-200">
-                {errorMsg}
+          {isBusy ? (
+            <div className="rounded-2xl bg-[#070B14] border border-white/10 p-6 text-center space-y-4">
+              <div className="w-16 h-16 rounded-full bg-sky-500/15 border border-sky-400/30 mx-auto flex items-center justify-center">
+                {status === 'confirming' ? (
+                  <CheckCircle2 className="w-8 h-8 text-emerald-400" />
+                ) : (
+                  <Loader2 className="w-8 h-8 text-sky-400 animate-spin" />
+                )}
               </div>
-            )}
 
-            <button
-              onClick={() => connectToSession(pairingCode)}
-              disabled={status === 'connecting'}
-              className="w-full py-3.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-bold text-sm transition-colors flex items-center justify-center gap-2"
-            >
-              <Gamepad2 className="w-4 h-4" />
-              {status === 'connecting' ? 'Pareando com a TV...' : 'Conectar Controle à TV'}
-            </button>
-          </div>
+              <div className="space-y-1">
+                <div className="text-base font-bold text-white">
+                  {status === 'confirming' ? 'Controle conectado' : 'Conectando à televisão...'}
+                </div>
+                <div className="text-xs text-sky-400 font-medium">{connectMessage}</div>
+                <div className="text-xs text-slate-400 font-mono-tabular">
+                  {tvName} · Sessão #{pairingCode}
+                  {playerInfo ? ` · Jogador ${playerInfo.slot}` : ''}
+                </div>
+              </div>
 
-          <p className="mt-5 text-xs text-slate-500 text-center leading-relaxed">
-            O jogo é executado e exibido exclusivamente na Smart TV. Este smartphone opera como controle sem fio dedicado.
+              <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    status === 'confirming' ? 'bg-emerald-400' : 'bg-sky-400'
+                  }`}
+                  style={{ width: `${connectProgress}%` }}
+                />
+              </div>
+
+              {status === 'confirming' ? (
+                <button
+                  onClick={() => setStatus('connected')}
+                  className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs"
+                >
+                  Abrir Controle Virtual Agora
+                </button>
+              ) : (
+                <button
+                  onClick={handleDisconnect}
+                  className="text-xs text-slate-400 hover:text-white underline"
+                >
+                  Cancelar e editar código
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">Seu Nome / Apelido</label>
+                <input
+                  type="text"
+                  value={playerName}
+                  maxLength={20}
+                  onChange={(e) => setPlayerName(e.target.value)}
+                  placeholder="Ex: Jogador 1"
+                  className="w-full px-4 py-3 rounded-xl bg-slate-950 border border-white/10 text-white text-sm focus:outline-none focus:border-sky-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">Código da Sessão na TV (6 dígitos)</label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={pairingCode}
+                  maxLength={6}
+                  onChange={(e) => setPairingCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="000000"
+                  className="w-full px-4 py-3.5 rounded-xl bg-slate-950 border border-white/10 text-center text-2xl font-bold font-mono-tabular tracking-[0.35em] text-sky-400 focus:outline-none focus:border-sky-400"
+                />
+              </div>
+
+              {errorMsg && (
+                <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-4 py-3 text-xs text-rose-200 flex items-start gap-2 leading-relaxed">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              <button
+                onClick={() => connectToSession(pairingCode)}
+                className="w-full py-3.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-sm transition-colors flex items-center justify-center gap-2"
+              >
+                {errorMsg ? <RefreshCw className="w-4 h-4" /> : <Gamepad2 className="w-4 h-4" />}
+                {errorMsg ? 'Tentar Novamente' : 'Conectar Controle à TV'}
+              </button>
+            </div>
+          )}
+
+          <p className="text-xs text-slate-500 text-center leading-relaxed">
+            O jogo é exibido exclusivamente na Smart TV. Este smartphone envia comandos em tempo real via WebSocket.
           </p>
         </div>
       </div>
@@ -470,6 +672,12 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
       {isPortrait && !embedded && (
         <div className="bg-sky-500/15 border-b border-sky-400/25 px-3 py-1.5 text-[11px] text-sky-200 text-center">
           Gire o smartphone para a posição horizontal para melhor ergonomia de controle.
+        </div>
+      )}
+      {!tvOnline && (
+        <div className="bg-amber-500/15 border-b border-amber-400/25 px-3 py-1.5 text-[11px] text-amber-200 flex items-center justify-center gap-1.5">
+          <Tv className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <span>Smart TV offline no momento · Aguardando a TV retornar à sessão #{pairingCode}</span>
         </div>
       )}
 
