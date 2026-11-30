@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { ConnectedPlayer, ControllerInputState, GameDefinition, PlatformCompatibilityReport } from '../types/playlink';
 import { soundEngine } from '../utils/audio';
+import { QRCodeSVG } from '../components/common/QRCodeSVG';
 
 interface ExternalBridgeViewportProps {
   game: GameDefinition;
@@ -55,10 +56,6 @@ export const ExternalBridgeViewport: React.FC<ExternalBridgeViewportProps> = ({
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const hostUrl = pairingCode && origin ? `${origin}/?mode=host&session=${pairingCode}` : '';
-  const hostQrUrl =
-    pairingCode.length === 6 && origin
-      ? `/api/qr?mode=host&code=${encodeURIComponent(pairingCode)}&origin=${encodeURIComponent(origin)}`
-      : '';
 
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
@@ -612,11 +609,7 @@ export const ExternalBridgeViewport: React.FC<ExternalBridgeViewportProps> = ({
                 />
                 {!hostStreamActive && (
                   <div className="p-6 max-w-md text-center space-y-4">
-                    {hostQrUrl && (
-                      <div className="w-36 h-36 bg-white rounded-xl p-2 mx-auto">
-                        <img src={hostQrUrl} alt="QR Code Host Streamer" className="w-full h-full object-contain" />
-                      </div>
-                    )}
+                    {hostUrl && <QRCodeSVG value={hostUrl} size={144} className="mx-auto" />}
                     <div className="text-sm font-semibold text-white">
                       Transmita um jogo real do PC ou dispositivo compatível para esta TV
                     </div>

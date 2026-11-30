@@ -161,17 +161,20 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
   }, []);
 
   const ensureSession = useCallback(async () => {
-    try {
-      const res = await fetch('/api/sessions', { method: 'POST' });
-      if (!res.ok) return;
-      const data = await res.json();
-      setSessionId(data.sessionId);
-      setPairingCode(data.pairingCode);
-      setHostSecret(data.hostSecret);
-      setExpiresAt(data.expiresAt);
-      connectTVSocket(data.sessionId, data.hostSecret);
-    } catch {
-      // retry silently on next check
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch('/api/sessions', { method: 'POST' });
+        if (!res.ok) throw new Error('session error');
+        const data = await res.json();
+        setSessionId(data.sessionId);
+        setPairingCode(data.pairingCode);
+        setHostSecret(data.hostSecret);
+        setExpiresAt(data.expiresAt);
+        connectTVSocket(data.sessionId, data.hostSecret);
+        return;
+      } catch {
+        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+      }
     }
   }, [connectTVSocket]);
 
