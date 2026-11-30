@@ -139,6 +139,9 @@ function broadcastSessionState(session: PlaylinkSession) {
   if (session.tvWs && session.tvWs.readyState === WebSocket.OPEN) {
     session.tvWs.send(payload);
   }
+  if (session.hostWs && session.hostWs.readyState === WebSocket.OPEN) {
+    session.hostWs.send(payload);
+  }
   for (const ctrl of session.controllers.values()) {
     if (ctrl.ws && ctrl.ws.readyState === WebSocket.OPEN) {
       ctrl.ws.send(payload);
@@ -247,6 +250,21 @@ async function startServer() {
       pairingCode: session.pairingCode,
       hostSecret: session.hostSecret,
       expiresAt: session.expiresAt,
+    });
+  });
+
+  app.get('/api/sessions/validate/:code', (req, res) => {
+    const rawCode = String(req.params.code || '').replace(/\D/g, '').slice(0, 6);
+    const sid = sessionIdByCode.get(rawCode);
+    const session = sid ? sessionsById.get(sid) : undefined;
+    if (!session || session.expiresAt < Date.now()) {
+      return res.status(404).json({ valid: false });
+    }
+    return res.json({
+      valid: true,
+      activeGameId: session.activeGameId,
+      playersCount: session.controllers.size,
+      tvOnline: Boolean(session.tvWs && session.tvWs.readyState === WebSocket.OPEN),
     });
   });
 
@@ -595,11 +613,41 @@ async function startServer() {
           JSON.stringify({
             type: 'host:joined',
             sessionId: session.sessionId,
+            pairingCode: session.pairingCode,
             activeGameId: session.activeGameId,
+            players: getPublicPlayers(session),
           }),
         );
         if (session.tvWs && session.tvWs.readyState === WebSocket.OPEN) {
           session.tvWs.send(JSON.stringify({ type: 'tv:host_status', connected: true }));
+        }
+        return;
+      }
+
+      // 10b. TV requests a fresh WebRTC offer from connected Host (e.g. viewport mounted late)
+      if (type === 'tv:request_offer' && boundRole === 'tv' && boundSessionId) {
+        const session = sessionsById.get(boundSessionId);
+        if (session?.hostWs && session.hostWs.readyState === WebSocket.OPEN) {
+          session.hostWs.send(JSON.stringify({ type: 'tv:request_offer' }));
+          ws.send(JSON.stringify({ type: 'tv:host_status', connected: true }));
+        } else {
+          ws.send(JSON.stringify({ type: 'tv:host_status', connected: false }));
+        }
+        return;
+      }
+
+      // 10c. Host notifies TV when local stream starts or stops
+      if (type === 'host:stream_status' && boundRole === 'host' && boundSessionId) {
+        const session = sessionsById.get(boundSessionId);
+        if (session?.tvWs && session.tvWs.readyState === WebSocket.OPEN) {
+          session.tvWs.send(
+            JSON.stringify({
+              type: 'tv:host_status',
+              connected: true,
+              streaming: Boolean(msg.streaming),
+              sourceLabel: sanitizeText(msg.sourceLabel, '', 32),
+            }),
+          );
         }
         return;
       }

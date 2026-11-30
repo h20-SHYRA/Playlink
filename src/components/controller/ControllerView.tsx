@@ -35,6 +35,7 @@ interface ControllerViewProps {
   savedLayouts: Record<string, ControllerCustomization>;
   onSaveLayout: (gameId: string, layout: ControllerCustomization) => void;
   onSwitchToTV?: () => void;
+  embedded?: boolean;
 }
 
 const DEFAULT_CUSTOMIZATION: ControllerCustomization = {
@@ -74,6 +75,7 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
   savedLayouts,
   onSaveLayout,
   onSwitchToTV,
+  embedded = false,
 }) => {
   const [pairingCode, setPairingCode] = useState(initialCode.replace(/\D/g, '').slice(0, 6));
   const [playerName, setPlayerName] = useState('Jogador');
@@ -251,11 +253,19 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
     [playerName, triggerVibrate],
   );
 
-  // Auto-join if URL already has ?session=XXXXXX
+  // Auto-join if URL or parent Host updates initialCode to 6 digits
   useEffect(() => {
-    if (initialCode && initialCode.replace(/\D/g, '').length === 6) {
-      connectToSession(initialCode);
+    const clean = initialCode.replace(/\D/g, '').slice(0, 6);
+    if (clean.length === 6) {
+      setPairingCode(clean);
+      if (status === 'disconnected' && !manualLeaveRef.current) {
+        connectToSession(clean);
+      }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialCode]);
+
+  useEffect(() => {
     return () => {
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (wsRef.current) {
@@ -263,7 +273,6 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
         wsRef.current.close();
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Periodic RTT latency ping + continuous stick stream when tilted
@@ -359,7 +368,11 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
   // PAIRING VIEW
   if (status !== 'connected') {
     return (
-      <div className="min-h-screen bg-[#070A10] text-slate-100 flex flex-col items-center justify-center p-6">
+      <div
+        className={`${
+          embedded ? 'w-full py-6 px-4 rounded-2xl border border-white/10 bg-[#070A10]' : 'min-h-screen bg-[#070A10] p-6'
+        } text-slate-100 flex flex-col items-center justify-center`}
+      >
         <div className="w-full max-w-md bg-[#0D1322] border border-white/10 rounded-2xl p-7 shadow-2xl">
           <div className="flex items-center justify-between mb-6">
             <div>
@@ -446,9 +459,15 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
     'controller-surface rounded-full font-bold flex flex-col items-center justify-center border transition-transform duration-75 active:scale-90 select-none';
 
   return (
-    <div className="controller-surface fixed inset-0 bg-[#060912] text-slate-100 flex flex-col justify-between overflow-hidden select-none">
+    <div
+      className={`controller-surface ${
+        embedded
+          ? 'w-full min-h-[380px] rounded-2xl border border-white/15 shadow-2xl'
+          : 'fixed inset-0'
+      } bg-[#060912] text-slate-100 flex flex-col justify-between overflow-hidden select-none`}
+    >
       {/* Subtle Portrait Hint Banner (does not block play) */}
-      {isPortrait && (
+      {isPortrait && !embedded && (
         <div className="bg-sky-500/15 border-b border-sky-400/25 px-3 py-1.5 text-[11px] text-sky-200 text-center">
           Gire o smartphone para a posição horizontal para melhor ergonomia de controle.
         </div>
@@ -565,13 +584,13 @@ export const ControllerView: React.FC<ControllerViewProps> = ({
       </div>
 
       {/* MAIN GAMEPAD SURFACE */}
-      <div className="flex-1 flex items-center justify-between px-4 sm:px-8 py-2 gap-3 relative">
+      <div className="flex-1 flex flex-wrap md:flex-nowrap items-center justify-between px-3 sm:px-8 py-3 gap-3 relative overflow-x-auto">
         {/* LEFT SIDE: Left Analog + D-Pad + Move Button */}
         <div
           style={{
             transform: `translate(${custom.leftClusterOffset.x}px, ${custom.leftClusterOffset.y}px) scale(${custom.scale})`,
           }}
-          className="flex items-center gap-4 sm:gap-6 origin-left"
+          className="flex items-center gap-3 sm:gap-6 origin-left"
         >
           <div className="flex flex-col items-center gap-3">
             <VirtualStick

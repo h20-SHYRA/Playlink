@@ -53,6 +53,7 @@ interface TVConsoleViewProps {
   onUpdateSettings: (partial: Partial<ConsoleSettings>) => Promise<void>;
   onRecordMatch: (entry: Omit<MatchHistoryEntry, 'id' | 'playedAt'>) => Promise<void>;
   onSwitchToControllerMode: (pairingCode: string) => void;
+  onSwitchToHostMode: (pairingCode: string) => void;
 }
 
 const SECTION_ORDER: TVSection[] = ['home', 'library', 'external', 'profiles', 'settings'];
@@ -66,6 +67,7 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
   onUpdateSettings,
   onRecordMatch,
   onSwitchToControllerMode,
+  onSwitchToHostMode,
 }) => {
   const [section, setSection] = useState<TVSection>('home');
   const [selectedCategory, setSelectedCategory] = useState<string>('Todos');
@@ -382,6 +384,7 @@ export const TVConsoleView: React.FC<TVConsoleViewProps> = ({
             compatibility={compatibility}
             isFullscreen={isFullscreen}
             onToggleFullscreen={() => toggleFullscreen()}
+            onSwitchToHostMode={onSwitchToHostMode}
             onTriggerHaptic={triggerHaptic}
             onExitGame={handleExitGame}
           />

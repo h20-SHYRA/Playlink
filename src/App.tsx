@@ -122,6 +122,8 @@ export default function App() {
     return (
       <HostStreamerView
         initialCode={controllerSessionCode}
+        savedLayouts={controllerLayouts}
+        onSaveLayout={handleSaveControllerLayout}
         onSwitchToTV={() => {
           window.history.replaceState({}, '', '/');
           setViewMode('tv');
@@ -168,6 +170,11 @@ export default function App() {
           setControllerSessionCode(code);
           window.history.replaceState({}, '', `/?mode=controller&session=${code}`);
           setViewMode('controller');
+        }}
+        onSwitchToHostMode={(code) => {
+          setControllerSessionCode(code);
+          window.history.replaceState({}, '', `/?mode=host&session=${code}`);
+          setViewMode('host');
         }}
       />
     </>

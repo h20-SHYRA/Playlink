@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Copy,
   ExternalLink,
   Maximize2,
@@ -8,6 +9,7 @@ import {
   Radio,
   ShieldCheck,
   Smartphone,
+  Volume2,
   Wifi,
 } from 'lucide-react';
 import type { ConnectedPlayer, ControllerInputState, GameDefinition, PlatformCompatibilityReport } from '../types/playlink';
@@ -23,6 +25,7 @@ interface ExternalBridgeViewportProps {
   compatibility: PlatformCompatibilityReport;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
+  onSwitchToHostMode?: (pairingCode: string) => void;
   onTriggerHaptic: (slot: number | null, pattern: number[]) => void;
   onExitGame: (finalScores: { name: string; slot: number; score: number }[], durationSec: number) => void;
 }
@@ -40,22 +43,40 @@ export const ExternalBridgeViewport: React.FC<ExternalBridgeViewportProps> = ({
   compatibility,
   isFullscreen,
   onToggleFullscreen,
+  onSwitchToHostMode,
   onTriggerHaptic,
   onExitGame,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const startTimeRef = useRef(Date.now());
   const keysRef = useRef<Record<string, boolean>>({});
 
   const [lastAction, setLastAction] = useState<string>('Aguardando comando do smartphone...');
   const [executionView, setExecutionView] = useState<'interactive-bridge' | 'webrtc-stream'>('interactive-bridge');
+  const [hostConnected, setHostConnected] = useState(false);
   const [hostStreamActive, setHostStreamActive] = useState(false);
+  const [streamMutedFallback, setStreamMutedFallback] = useState(false);
   const [copiedHostLink, setCopiedHostLink] = useState(false);
+  const [customOrigin, setCustomOrigin] = useState(() =>
+    typeof window !== 'undefined' ? window.location.origin : '',
+  );
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const hostUrl = pairingCode && origin ? `${origin}/?mode=host&session=${pairingCode}` : '';
+  const activeOrigin = (customOrigin || (typeof window !== 'undefined' ? window.location.origin : '')).replace(
+    /\/+$/,
+    '',
+  );
+  const isPrivateDevPreview =
+    typeof window !== 'undefined' && window.location.hostname.startsWith('ais-dev-');
+  const sharedPublicOrigin =
+    typeof window !== 'undefined'
+      ? window.location.origin.replace('https://ais-dev-', 'https://ais-pre-')
+      : '';
+
+  const hostUrl = pairingCode && activeOrigin ? `${activeOrigin}/?mode=host&session=${pairingCode}` : '';
 
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
@@ -72,32 +93,62 @@ export const ExternalBridgeViewport: React.FC<ExternalBridgeViewportProps> = ({
     };
   }, []);
 
+  const attachRemoteStream = (stream: MediaStream) => {
+    remoteStreamRef.current = stream;
+    const vid = remoteVideoRef.current;
+    if (!vid) return;
+    vid.srcObject = stream;
+    vid.play().catch(() => {
+      vid.muted = true;
+      setStreamMutedFallback(true);
+      vid.play().catch(() => {});
+    });
+  };
+
+  // Re-attach stream if view toggles back to webrtc-stream
+  useEffect(() => {
+    if (executionView === 'webrtc-stream' && remoteStreamRef.current && remoteVideoRef.current) {
+      attachRemoteStream(remoteStreamRef.current);
+    }
+  }, [executionView, hostStreamActive]);
+
   // Listen to WebRTC Signaling from External Host Streamer over existing TV WebSocket
   useEffect(() => {
     const ws = wsRef.current;
     if (!ws) return;
 
+    const requestOffer = () => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'tv:request_offer' }));
+      }
+    };
+
     const handleWsMsg = async (evt: MessageEvent) => {
       try {
         const msg = JSON.parse(evt.data as string);
         if (msg.type === 'tv:host_status') {
-          if (!msg.connected) {
+          setHostConnected(Boolean(msg.connected));
+          if (!msg.connected || msg.streaming === false) {
             setHostStreamActive(false);
+            remoteStreamRef.current = null;
             if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
+          } else if (msg.connected && !hostStreamActive) {
+            requestOffer();
           }
           return;
         }
         if (msg.type === 'rtc:offer' && msg.payload) {
           if (pcRef.current) pcRef.current.close();
+          pendingIceRef.current = [];
           const pc = new RTCPeerConnection(RTC_CONFIG);
           pcRef.current = pc;
 
           pc.ontrack = (trackEvt) => {
-            if (remoteVideoRef.current && trackEvt.streams[0]) {
-              remoteVideoRef.current.srcObject = trackEvt.streams[0];
-              setHostStreamActive(true);
-              setExecutionView('webrtc-stream');
-            }
+            const incomingStream = trackEvt.streams[0] || new MediaStream([trackEvt.track]);
+            attachRemoteStream(incomingStream);
+            setHostConnected(true);
+            setHostStreamActive(true);
+            setExecutionView('webrtc-stream');
           };
 
           pc.onicecandidate = (iceEvt) => {
@@ -107,13 +158,22 @@ export const ExternalBridgeViewport: React.FC<ExternalBridgeViewportProps> = ({
           };
 
           await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
+          for (const candidate of pendingIceRef.current) {
+            await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+          }
+          pendingIceRef.current = [];
+
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           ws.send(JSON.stringify({ type: 'rtc:answer', payload: answer }));
           return;
         }
-        if (msg.type === 'rtc:ice' && pcRef.current && msg.payload) {
-          await pcRef.current.addIceCandidate(new RTCIceCandidate(msg.payload));
+        if (msg.type === 'rtc:ice' && msg.payload) {
+          if (pcRef.current && pcRef.current.remoteDescription) {
+            await pcRef.current.addIceCandidate(new RTCIceCandidate(msg.payload)).catch(() => {});
+          } else {
+            pendingIceRef.current.push(msg.payload);
+          }
         }
       } catch {
         // ignore signaling error
@@ -121,6 +181,7 @@ export const ExternalBridgeViewport: React.FC<ExternalBridgeViewportProps> = ({
     };
 
     ws.addEventListener('message', handleWsMsg);
+    requestOffer();
     return () => {
       ws.removeEventListener('message', handleWsMsg);
       if (pcRef.current) {
@@ -128,6 +189,7 @@ export const ExternalBridgeViewport: React.FC<ExternalBridgeViewportProps> = ({
         pcRef.current = null;
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wsRef]);
 
   // Rich Game-Specific Interactive Bridge Viewport
@@ -551,7 +613,12 @@ export const ExternalBridgeViewport: React.FC<ExternalBridgeViewportProps> = ({
               Simulação Interativa
             </button>
             <button
-              onClick={() => setExecutionView('webrtc-stream')}
+              onClick={() => {
+                setExecutionView('webrtc-stream');
+                if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && !hostStreamActive) {
+                  wsRef.current.send(JSON.stringify({ type: 'tv:request_offer' }));
+                }
+              }}
               className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
                 executionView === 'webrtc-stream'
                   ? 'bg-sky-500 text-slate-950 font-semibold'
@@ -580,69 +647,142 @@ export const ExternalBridgeViewport: React.FC<ExternalBridgeViewportProps> = ({
       <div className="max-w-6xl w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Main TV Video Receiver / Interactive Bridge Stage */}
         <div className="lg:col-span-8 bg-[#0B101D] border border-white/10 rounded-2xl overflow-hidden">
-          <div className="px-5 py-3 border-b border-white/10 flex items-center justify-between text-xs text-slate-300">
+          <div className="px-5 py-3 border-b border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
             <div className="flex items-center gap-2">
               <MonitorPlay className="w-4 h-4 text-sky-400" />
               <span>
                 {executionView === 'webrtc-stream'
                   ? hostStreamActive
                     ? 'Recebendo Vídeo ao Vivo via WebRTC'
-                    : 'Aguardando Transmissão do Dispositivo Host'
+                    : hostConnected
+                      ? 'Host Pareado · Aguardando início da transmissão de vídeo'
+                      : 'Aguardando Transmissão do Dispositivo Host'
                   : `Ambiente Interativo do Perfil (${game.controllerPreset})`}
               </span>
             </div>
-            <div className="font-mono-tabular text-slate-400">
-              {compatibility.webrtc ? 'WebRTC Ativo' : 'HLS Fallback'} · Sessão {pairingCode}
+            <div className="flex items-center gap-2 font-mono-tabular text-slate-400">
+              {streamMutedFallback && hostStreamActive && (
+                <button
+                  onClick={() => {
+                    if (remoteVideoRef.current) {
+                      remoteVideoRef.current.muted = false;
+                      remoteVideoRef.current.play().catch(() => {});
+                    }
+                    setStreamMutedFallback(false);
+                  }}
+                  className="px-2.5 py-1 rounded-md bg-amber-400 text-slate-950 font-sans font-bold text-[11px] flex items-center gap-1"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  Ativar Áudio
+                </button>
+              )}
+              <span>
+                {compatibility.webrtc ? 'WebRTC Ativo' : 'HLS Fallback'} · Sessão {pairingCode || '------'}
+              </span>
             </div>
           </div>
 
-          <div className="relative bg-[#070B14] aspect-video">
-            {executionView === 'interactive-bridge' ? (
-              <canvas ref={canvasRef} className="w-full h-full block" />
-            ) : (
-              <div className="w-full h-full relative flex items-center justify-center">
-                <video
-                  ref={remoteVideoRef}
-                  autoPlay
-                  playsInline
-                  className={`w-full h-full object-contain bg-black ${hostStreamActive ? 'block' : 'hidden'}`}
-                />
-                {!hostStreamActive && (
-                  <div className="p-6 max-w-md text-center space-y-4">
-                    {hostUrl && <QRCodeSVG value={hostUrl} size={144} className="mx-auto" />}
-                    <div className="text-sm font-semibold text-white">
-                      Transmita um jogo real do PC ou dispositivo compatível para esta TV
+          <div className="relative bg-[#070B14] min-h-[340px] sm:aspect-video">
+            <canvas
+              ref={canvasRef}
+              className={`w-full h-full ${executionView === 'interactive-bridge' ? 'block' : 'hidden'}`}
+            />
+
+            <video
+              ref={remoteVideoRef}
+              autoPlay
+              playsInline
+              className={`w-full h-full object-contain bg-black ${
+                executionView === 'webrtc-stream' && hostStreamActive ? 'block' : 'hidden'
+              }`}
+            />
+
+            {executionView === 'webrtc-stream' && !hostStreamActive && (
+              <div className="p-5 sm:p-6 flex flex-col items-center justify-center text-center space-y-4">
+                {isPrivateDevPreview && (
+                  <div className="w-full max-w-xl rounded-xl bg-amber-500/10 border border-amber-400/30 p-3.5 text-left space-y-2">
+                    <div className="flex items-start gap-2 text-xs text-amber-200">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        Você está na prévia privada (<code className="text-amber-300">ais-dev</code>). Para o link do Host funcionar em outro celular ou PC sem bloqueio de login, abra a TV no link público compartilhado:
+                      </div>
                     </div>
-                    <p className="text-xs text-slate-400 leading-relaxed">
-                      Abra o link do Host no computador onde o jogo ({game.title}) está rodando e selecione a janela para transmitir via WebRTC com baixa latência.
-                    </p>
-                    <div className="flex flex-wrap items-center justify-center gap-2">
-                      <button
-                        onClick={() => {
-                          if (!hostUrl) return;
-                          navigator.clipboard?.writeText(hostUrl).catch(() => {});
-                          setCopiedHostLink(true);
-                          setTimeout(() => setCopiedHostLink(false), 1800);
-                        }}
-                        className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white flex items-center gap-1.5"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                        {copiedHostLink ? 'Link Host Copiado' : 'Copiar Link Host'}
-                      </button>
-                      {hostUrl && (
-                        <a
-                          href={hostUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold flex items-center gap-1.5"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          Abrir Transmissor Host
-                        </a>
-                      )}
-                    </div>
+                    <a
+                      href={sharedPublicOrigin}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="ml-6 px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Abrir TV no Link Público (Host Liberado)
+                    </a>
                   </div>
                 )}
+
+                {hostUrl && <QRCodeSVG value={hostUrl} size={144} className="mx-auto" />}
+
+                <div className="space-y-1 max-w-lg">
+                  <div className="text-sm font-semibold text-white">
+                    Transmita para a TV e use o próprio dispositivo como Controle
+                  </div>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    No modo Host + Controle, você transmite vídeo ao vivo via WebRTC (janela do jogo no PC, câmera ou vídeo local no celular) e controla o jogo pelo mesmo aparelho.
+                  </p>
+                </div>
+
+                {hostUrl && (
+                  <div className="w-full max-w-lg rounded-lg bg-slate-950 border border-white/10 px-3 py-1.5 text-[11px] font-mono-tabular text-slate-400 break-all">
+                    {hostUrl}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    onClick={() => {
+                      if (!hostUrl) return;
+                      navigator.clipboard?.writeText(hostUrl).catch(() => {});
+                      setCopiedHostLink(true);
+                      setTimeout(() => setCopiedHostLink(false), 1800);
+                    }}
+                    disabled={!hostUrl}
+                    className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-medium text-white flex items-center gap-1.5"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    {copiedHostLink ? 'Link Host Copiado' : 'Copiar Link Host'}
+                  </button>
+                  {hostUrl && (
+                    <a
+                      href={hostUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Abrir Host em Nova Aba
+                    </a>
+                  )}
+                  {onSwitchToHostMode && pairingCode && (
+                    <button
+                      onClick={() => onSwitchToHostMode(pairingCode)}
+                      className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 text-white text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <Smartphone className="w-3.5 h-3.5 text-sky-400" />
+                      Abrir Host Nesta Tela
+                    </button>
+                  )}
+                </div>
+
+                <div className="w-full max-w-lg text-left space-y-1 pt-1">
+                  <label className="block text-[11px] text-slate-500">
+                    Endereço Base do Link Host (ajuste para IP local se necessário):
+                  </label>
+                  <input
+                    type="text"
+                    value={customOrigin}
+                    onChange={(e) => setCustomOrigin(e.target.value)}
+                    className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-white/10 text-[11px] font-mono-tabular text-slate-300"
+                  />
+                </div>
               </div>
             )}
 
